@@ -49,6 +49,16 @@ export interface RegisteredWorker {
 
   /** Enable automatic lease extension (heartbeat) for long-running tasks. */
   leaseExtendEnabled?: boolean;
+
+  /**
+   * The object the worker method runs on. Set when an object of the decorated
+   * method's class is built (new Stage 3 decorators only); `executeFunction` is
+   * then the method bound to it, so `this` works inside the worker. Absent for
+   * standalone functions, static methods, legacy decorators and classes that
+   * are never instantiated. When the class is instantiated more than once, the
+   * last object wins.
+   */
+  boundObject?: object;
 }
 
 /**

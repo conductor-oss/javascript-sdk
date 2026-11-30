@@ -387,3 +387,79 @@ describe("Worker Registry", () => {
     expect(getRegisteredWorker("domain_task", "staging")).toBeUndefined();
   });
 });
+
+describe("@worker decorator - New API class methods run on their object", () => {
+  beforeEach(() => {
+    clearWorkerRegistry();
+  });
+
+  afterEach(() => {
+    clearWorkerRegistry();
+  });
+
+  /**
+   * Applies `worker(options)` to `method` the way a TypeScript 5.0+ runtime does
+   * for an instance method, and returns `build(object)`, which runs the
+   * initializers the way `new Class()` does.
+   */
+  function decorateMethod(
+    options: { taskDefName: string },
+    method: (task: Task) => Promise<unknown>,
+    isStatic = false
+  ) {
+    const initializers: ((this: unknown) => void)[] = [];
+    worker(options)(method as never, {
+      kind: "method",
+      name: method.name,
+      static: isStatic,
+      addInitializer: (initializer: (this: unknown) => void) => {
+        initializers.push(initializer);
+      },
+    } as never);
+    return (object: object) => {
+      for (const initializer of initializers) initializer.call(object);
+    };
+  }
+
+  test("runs the method on the object built from its class, so `this` works", async () => {
+    async function greet(this: { greeting: string }, task: Task) {
+      return {
+        status: "COMPLETED" as const,
+        outputData: { text: `${this.greeting} ${task.taskId}` },
+      };
+    }
+    const build = decorateMethod({ taskDefName: "bound_greet" }, greet);
+    const greeter = { greeting: "hello" };
+
+    build(greeter);
+
+    const registered = getRegisteredWorker("bound_greet");
+    expect(registered?.boundObject).toBe(greeter);
+    await expect(registered?.executeFunction({ taskId: "t1" } as Task)).resolves.toEqual({
+      status: "COMPLETED",
+      outputData: { text: "hello t1" },
+    });
+  });
+
+  test("keeps the unbound method when no object is built", () => {
+    async function noop(_task: Task) {
+      return { status: "COMPLETED" as const, outputData: {} };
+    }
+    decorateMethod({ taskDefName: "never_built" }, noop);
+
+    const registered = getRegisteredWorker("never_built");
+    expect(registered?.boundObject).toBeUndefined();
+    expect(registered?.executeFunction).toBe(noop);
+  });
+
+  test("does not bind static methods", () => {
+    async function staticTask(_task: Task) {
+      return { status: "COMPLETED" as const, outputData: {} };
+    }
+    decorateMethod({ taskDefName: "static_task" }, staticTask, true);
+
+    const registered = getRegisteredWorker("static_task");
+    expect(registered?.boundObject).toBeUndefined();
+    expect(registered?.executeFunction).toBe(staticTask);
+  });
+});
