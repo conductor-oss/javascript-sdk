@@ -21,7 +21,7 @@
 
 import { describe, expect, beforeAll, afterAll, jest } from '@jest/globals';
 import { AgentRuntime } from '@io-orkes/conductor-javascript/agents';
-import { checkServerHealth, itSkipIf, expectMsg, MODEL } from './helpers';
+import { checkServerHealth, itSkipIf, expectMsg, MODEL, ANTHROPIC_MODEL } from './helpers';
 
 
 jest.setTimeout(300_000); // ported from vitest describe({ timeout }) options
@@ -139,7 +139,7 @@ describe('Suite 11: LangGraph Integration', () => {
     });
 
     (graph as any)._agentspan = {
-      model: 'anthropic/claude-sonnet-4-6',
+      model: ANTHROPIC_MODEL,
       tools: [calculateTool, countWordsTool, reverseTool],
       framework: 'langgraph',
     };
@@ -189,7 +189,7 @@ describe('Suite 11: LangGraph Integration', () => {
     const graph = createReactAgent({ llm, tools: [multiplyTool], name: 'e2e_lg_schema' });
 
     (graph as any)._agentspan = {
-      model: 'anthropic/claude-sonnet-4-6',
+      model: ANTHROPIC_MODEL,
       tools: [multiplyTool],
       framework: 'langgraph',
     };
@@ -461,7 +461,7 @@ describe('Suite 11: LangGraph Integration', () => {
     const graph = createReactAgent({ llm, tools: [], name: 'compile_hello_world' });
 
     (graph as any)._agentspan = {
-      model: 'anthropic/claude-sonnet-4-6',
+      model: ANTHROPIC_MODEL,
       tools: [],
       framework: 'langgraph',
     };
@@ -510,7 +510,7 @@ describe('Suite 11: LangGraph Integration', () => {
     });
 
     (graph as any)._agentspan = {
-      model: 'anthropic/claude-sonnet-4-6',
+      model: ANTHROPIC_MODEL,
       tools: [calculateTool, countWordsTool],
       framework: 'langgraph',
     };
@@ -604,7 +604,7 @@ describe('Suite 11: LangGraph Integration', () => {
     });
 
     (graph as any)._agentspan = {
-      model: 'anthropic/claude-sonnet-4-6',
+      model: ANTHROPIC_MODEL,
       tools: [multiplyTool],
       framework: 'langgraph',
     };
