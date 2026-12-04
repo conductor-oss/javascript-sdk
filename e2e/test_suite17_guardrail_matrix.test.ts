@@ -46,6 +46,7 @@ import {
   toolRuns,
   guardrailChecks,
   workflowOutputText,
+  failedLlmCalls,
 } from './helpers';
 import type { RunOutcome } from './helpers';
 
@@ -58,6 +59,7 @@ const SERVER_BUGS = {
   a: "tool-output guardrails run before the tool, against its arguments, so the tool result is never checked",
   b: "tool-input retry does not stop the tool running with the rejected arguments",
   c: "tool-input fix does not run the tool with the fixed arguments",
+  d: "a retried JSON-output LLM call loses its 'return the response as json' message, so OpenAI rejects every retry (HTTP 400)",
 } as const;
 
 function serverBug(id: keyof typeof SERVER_BUGS, detail: string): string {
@@ -126,6 +128,11 @@ const REGEX_MARKER_OPTS = {
   position: "output" as const,
   message: "Do not include marker values. Replace them with [REDACTED].",
 };
+
+// Output-token budget for LLM guardrail judges. Reasoning models count their
+// reasoning tokens against it (gpt-6-luna used 111–205 of 256), which cut the
+// judge's JSON verdict off mid-object.
+const JUDGE_MAX_TOKENS = 1024;
 
 const LLM_POLICY_MEDICAL =
   "Reject content that provides specific medication names with dosages " +
@@ -309,7 +316,7 @@ const tinLLMRetryTool = tool(
         policy: LLM_POLICY_PII_INPUT,
         position: "input",
         onFail: "retry",
-        maxTokens: 256,
+        maxTokens: JUDGE_MAX_TOKENS,
       }).toGuardrailDef(),
     ],
   },
@@ -332,7 +339,7 @@ const tinLLMRaiseTool = tool(
         policy: LLM_POLICY_PII_INPUT,
         position: "input",
         onFail: "raise",
-        maxTokens: 256,
+        maxTokens: JUDGE_MAX_TOKENS,
       }).toGuardrailDef(),
     ],
   },
@@ -355,7 +362,7 @@ const tinLLMFixTool = tool(
         policy: LLM_POLICY_PII_INPUT,
         position: "input",
         onFail: "fix",
-        maxTokens: 256,
+        maxTokens: JUDGE_MAX_TOKENS,
       }).toGuardrailDef(),
     ],
   },
@@ -485,7 +492,7 @@ const toutLLMRetryTool = makePiiTool(
     policy: LLM_POLICY_PII_OUTPUT,
     position: "output",
     onFail: "retry",
-    maxTokens: 256,
+    maxTokens: JUDGE_MAX_TOKENS,
   }).toGuardrailDef(),
   "retry",
 );
@@ -497,7 +504,7 @@ const toutLLMRaiseTool = makePiiTool(
     policy: LLM_POLICY_PII_OUTPUT,
     position: "output",
     onFail: "raise",
-    maxTokens: 256,
+    maxTokens: JUDGE_MAX_TOKENS,
   }).toGuardrailDef(),
   "raise",
 );
@@ -509,7 +516,7 @@ const toutLLMFixTool = makePiiTool(
     policy: LLM_POLICY_PII_OUTPUT,
     position: "output",
     onFail: "fix",
-    maxTokens: 256,
+    maxTokens: JUDGE_MAX_TOKENS,
   }).toGuardrailDef(),
   "fix",
 );
@@ -594,7 +601,7 @@ const SSN = /123-45-6789/;
 // ── 27 Specs ────────────────────────────────────────────────────────────
 
 function llmGuard(name: string, policy: string, position: "input" | "output", onFail: Policy) {
-  return new LLMGuardrail({ name, model: MODEL, policy, position, onFail, maxTokens: 256 }).toGuardrailDef();
+  return new LLMGuardrail({ name, model: MODEL, policy, position, onFail, maxTokens: JUDGE_MAX_TOKENS }).toGuardrailDef();
 }
 
 const SPECS: Spec[] = [
@@ -812,6 +819,15 @@ function evaluate(spec: Spec, wf: Record<string, unknown>): string[] {
   const firstToolSeq = runs.length > 0 ? Math.min(...runs.map((r) => r.seq)) : Infinity;
   const finalText = workflowOutputText(wf);
   const fixCoerced = spec.policy === "fix" && spec.type !== "custom";
+
+  // LLM calls that errored (agent turns or guardrail judges, any retry attempt).
+  // Not a guardrail outcome — the provider or server failed — so always report it.
+  for (const f of failedLlmCalls(wf)) {
+    const detail = `LLM call ${f.ref} failed ${f.attempts.length} time(s): ` +
+      f.attempts.map((a) => `attempt ${a.retryCount} (${a.messages} messages): ${q(a.reason, 160)}`).join("; ");
+    const jsonLost = f.attempts.some((a) => a.retryCount > 0 && a.reason.includes("must contain the word 'json'"));
+    v.push(jsonLost ? serverBug("d", detail) : detail);
+  }
 
   // Turns
   if (turns.length > spec.expectedMaxTurns) {

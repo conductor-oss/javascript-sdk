@@ -611,3 +611,27 @@ export function workflowOutputText(wf: Record<string, unknown>): string {
   if (typeof r === 'string') return r;
   return JSON.stringify(r ?? out);
 }
+
+/**
+ * LLM_CHAT_COMPLETE tasks (agent turns and guardrail judges) with at least one
+ * failed attempt, grouped by ref. Conductor keeps every retry as its own task,
+ * so each attempt's reason and message count is visible.
+ */
+export function failedLlmCalls(
+  wf: Record<string, unknown>,
+): { ref: string; attempts: { retryCount: number; messages: number; reason: string }[] }[] {
+  const byRef = new Map<string, { retryCount: number; messages: number; reason: string }[]>();
+  for (const t of tasksOf(wf)) {
+    if (t.taskType !== 'LLM_CHAT_COMPLETE' || !String(t.status).startsWith('FAILED')) continue;
+    const ref = String(t.referenceTaskName);
+    const messages = ((t.inputData as Record<string, unknown> | undefined)?.messages ?? []) as unknown[];
+    const list = byRef.get(ref) ?? [];
+    list.push({
+      retryCount: Number(t.retryCount ?? 0),
+      messages: messages.length,
+      reason: String(t.reasonForIncompletion ?? '').replace(/\s+/g, ' '),
+    });
+    byRef.set(ref, list);
+  }
+  return [...byRef.entries()].map(([ref, attempts]) => ({ ref, attempts }));
+}
