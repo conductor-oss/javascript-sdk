@@ -48,8 +48,19 @@ interface Result {
 // timeouts while leaving headroom for the per-call LLM retry backoff
 // (retryCount=3, exponential) added to LLM_CHAT_COMPLETE — under 27-way
 // concurrency a transient provider blip can otherwise push a retry workflow
-// past the old 5-min budget and report TIMEOUT.
+// past the old 5-min budget and report TIMEOUT. This is the absolute ceiling;
+// the drain grace window below normally ends polling well before it.
 const TIMEOUT = 720_000;
+// Fail a hung straggler fast instead of burning the whole 12-min budget on it.
+// All 27 workflows start within ~2s of each other, so once the pack has drained
+// the stragglers are hung, not slow — their completed peers prove the server and
+// provider are healthy right now. Once DRAIN_THRESHOLD of the 27 have reached a
+// terminal status, remaining workflows get only DRAIN_GRACE_MS more before we mark
+// them TIMEOUT. Worst case collapses from ~12 min to peak-completion + grace (~3-4
+// min) without touching the legitimate "everything is slow together" path, which
+// still has the full 720s ceiling.
+const DRAIN_THRESHOLD = 0.9;
+const DRAIN_GRACE_MS = 90_000;
 const BOTH = ["COMPLETED", "FAILED"];
 const RETRY_MAX_TURNS = 4;
 
@@ -1059,8 +1070,12 @@ describe("Suite 17: Guardrail Matrix (3x3x3)", () => {
     // Phase 2: poll round-robin until all complete or timeout
     let pending = handles.map((_, i) => i);
     const deadline = Date.now() + TIMEOUT;
+    // Once the pack has drained past DRAIN_THRESHOLD, start a short grace window;
+    // stragglers that outlast it are treated as hung and timed out early.
+    const drainTarget = Math.ceil(handles.length * DRAIN_THRESHOLD);
+    let drainDeadline = Infinity;
 
-    while (pending.length > 0 && Date.now() < deadline) {
+    while (pending.length > 0 && Date.now() < deadline && Date.now() < drainDeadline) {
       const stillPending: number[] = [];
       for (const i of pending) {
         const { spec, handle } = handles[i];
@@ -1094,6 +1109,13 @@ describe("Suite 17: Guardrail Matrix (3x3x3)", () => {
         }
       }
       pending = stillPending;
+      const completedSoFar = handles.length - pending.length;
+      if (drainDeadline === Infinity && completedSoFar >= drainTarget) {
+        drainDeadline = Date.now() + DRAIN_GRACE_MS;
+        console.log(
+          `\n  ${completedSoFar}/${handles.length} drained; ${pending.length} straggler(s) get ${DRAIN_GRACE_MS / 1000}s grace before TIMEOUT.\n`,
+        );
+      }
       if (pending.length > 0) {
         await sleep(1000);
       }
