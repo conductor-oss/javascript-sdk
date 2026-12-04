@@ -251,6 +251,24 @@ const handler = new TaskHandler({ client, scanForDecorated: true });
 await handler.startWorkers();
 ```
 
+When you build an object of the class, its `@worker` methods run on that object, so `this` works inside them. A worker can keep its dependencies as constructor parameters:
+
+```typescript
+class PaymentWorkers {
+  constructor(private readonly gateway: PaymentGateway) {}
+
+  @worker({ taskDefName: "process_payment" })
+  async processPayment(task: Task) {
+    const result = await this.gateway.charge(task.inputData.customerId, task.inputData.amount);
+    return { status: "COMPLETED" as const, outputData: { transactionId: result.id } };
+  }
+}
+
+new PaymentWorkers(new PaymentGateway()); // build once, before starting the TaskHandler
+```
+
+If the class is instantiated more than once, the last object is used.
+
 ### Option 2: Legacy decorators (experimentalDecorators)
 
 Use standalone functions. Add `"experimentalDecorators": true` to your `tsconfig.json`.

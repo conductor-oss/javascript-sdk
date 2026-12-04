@@ -221,6 +221,8 @@ export interface WorkerOptions {
 interface MethodDecoratorContext {
   kind: string;
   name: string | symbol;
+  static?: boolean;
+  addInitializer?: (initializer: (this: unknown) => void) => void;
 }
 
 /**
@@ -324,6 +326,22 @@ export function worker(options: WorkerOptions) {
 
     // Register in global registry for auto-discovery
     registerWorker(registeredWorker);
+
+    // New decorators: when an object of the class is built, run the task on
+    // that object so `this` works inside the worker method.
+    if (isNewApi) {
+      const context = propertyKeyOrContext as MethodDecoratorContext;
+      if (
+        context.kind === "method" &&
+        !context.static &&
+        typeof context.addInitializer === "function"
+      ) {
+        context.addInitializer(function (this: unknown) {
+          registeredWorker.executeFunction = executeFunction.bind(this);
+          registeredWorker.boundObject = this as object;
+        });
+      }
+    }
 
     // Create dual-mode wrapper that supports both execution and workflow builder mode
     const dualModeFunction = function (this: unknown, ...args: unknown[]) {
