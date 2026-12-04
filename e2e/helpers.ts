@@ -341,3 +341,273 @@ export async function findToolTasksDeep(
   await scanWorkflow(executionId, 0);
   return { results, allTasks };
 }
+
+// ── Bounded concurrent runs with restarts ───────────────────────────────
+
+/** Workflow statuses that end an execution. */
+const TERMINAL_STATUSES = new Set(['COMPLETED', 'FAILED', 'TERMINATED', 'TIMED_OUT']);
+
+function envInt(name: string, fallback: number): number {
+  const raw = process.env[name];
+  const n = raw === undefined ? NaN : Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+/**
+ * Limits for {@link runAllWithRestarts}: 60s per attempt, 10 attempts per
+ * workflow. Override with E2E_ATTEMPT_TIMEOUT_MS / E2E_MAX_ATTEMPTS (only to
+ * exercise the restart path locally).
+ */
+export function resolveRunLimits(): { attemptTimeoutMs: number; maxAttempts: number } {
+  return {
+    attemptTimeoutMs: envInt('E2E_ATTEMPT_TIMEOUT_MS', 60_000),
+    maxAttempts: envInt('E2E_MAX_ATTEMPTS', 10),
+  };
+}
+
+/** Minimal handle surface needed to run, poll and cancel a workflow. */
+export interface RunHandle {
+  readonly executionId: string;
+  getStatus(): Promise<{ status: string; isComplete: boolean }>;
+  cancel(): Promise<void>;
+}
+
+export interface RunJob {
+  key: string;
+  start: () => Promise<RunHandle>;
+}
+
+/** An attempt that did not finish in time and was cancelled. */
+export interface CancelledAttempt {
+  attempt: number;
+  executionId: string;
+  /** Task-by-task state of the workflow when it was cancelled. */
+  dump: string;
+}
+
+export interface RunOutcome {
+  executionId: string;
+  status: string;
+  /** Attempts that were cancelled before the one that finished. */
+  cancelled: CancelledAttempt[];
+}
+
+/**
+ * One line per task: seq, type, ref, status, poll count, worker. Enough to
+ * tell a task no worker picked up (SCHEDULED, pollCount 0) from one whose
+ * result never came back (IN_PROGRESS with a workerId).
+ */
+export async function dumpWorkflowTasks(executionId: string): Promise<string> {
+  try {
+    const wf = await getWorkflow(executionId);
+    const tasks = (wf.tasks ?? []) as Record<string, unknown>[];
+    const lines = tasks.map(
+      (t) =>
+        `    seq=${t.seq} ${t.taskType} ${t.referenceTaskName} ${t.status}` +
+        ` pollCount=${t.pollCount ?? 0} worker=${t.workerId ?? '-'}`,
+    );
+    return [`  workflow ${executionId} status=${wf.status}`, ...lines].join('\n');
+  } catch (err) {
+    return `  workflow ${executionId}: could not fetch (${err instanceof Error ? err.message : String(err)})`;
+  }
+}
+
+/**
+ * Run every job concurrently in rounds. Each round starts the jobs that have
+ * not finished yet and polls them for up to `attemptTimeoutMs`. A job that
+ * reaches a terminal status (any outcome — judging it is the caller's job) is
+ * done. A job still running at the deadline has its tasks dumped, is
+ * cancelled, and starts again in the next round. After `maxAttempts` rounds
+ * any job still unfinished makes this throw, with every cancelled attempt's
+ * dump in the message.
+ *
+ * Worst case is `maxAttempts * attemptTimeoutMs` plus start/cancel overhead.
+ */
+export async function runAllWithRestarts(
+  jobs: RunJob[],
+  limits = resolveRunLimits(),
+): Promise<Map<string, RunOutcome>> {
+  const { attemptTimeoutMs, maxAttempts } = limits;
+  const outcomes = new Map<string, RunOutcome>();
+  const cancelled = new Map<string, CancelledAttempt[]>(jobs.map((j) => [j.key, []]));
+  let pending = jobs;
+
+  for (let attempt = 1; attempt <= maxAttempts && pending.length > 0; attempt++) {
+    const running: { job: RunJob; handle: RunHandle | null; startError?: string }[] = [];
+    for (const job of pending) {
+      try {
+        running.push({ job, handle: await job.start() });
+      } catch (err) {
+        running.push({ job, handle: null, startError: err instanceof Error ? err.message : String(err) });
+      }
+    }
+    console.log(`  attempt ${attempt}: started ${running.length} workflow(s): ${pending.map((j) => j.key).join(', ')}`);
+
+    const deadline = Date.now() + attemptTimeoutMs;
+    let open = running.filter((r) => r.handle !== null);
+    while (open.length > 0 && Date.now() < deadline) {
+      const stillOpen: typeof open = [];
+      await Promise.all(
+        open.map(async (r) => {
+          try {
+            const s = await r.handle!.getStatus();
+            if (s.isComplete || TERMINAL_STATUSES.has(s.status)) {
+              outcomes.set(r.job.key, {
+                executionId: r.handle!.executionId,
+                status: s.status,
+                cancelled: cancelled.get(r.job.key)!,
+              });
+              return;
+            }
+          } catch {
+            // Transient status error — keep polling until the deadline.
+          }
+          stillOpen.push(r);
+        }),
+      );
+      open = stillOpen;
+      if (open.length > 0) await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+
+    const nextPending: RunJob[] = [];
+    for (const r of running) {
+      if (outcomes.has(r.job.key)) continue;
+      let dump: string;
+      let executionId = '-';
+      if (r.handle === null) {
+        dump = `  start failed: ${r.startError}`;
+      } else {
+        executionId = r.handle.executionId;
+        dump = await dumpWorkflowTasks(executionId);
+        try {
+          await r.handle.cancel();
+        } catch (err) {
+          dump += `\n  cancel failed: ${err instanceof Error ? err.message : String(err)}`;
+        }
+      }
+      cancelled.get(r.job.key)!.push({ attempt, executionId, dump });
+      console.log(`  attempt ${attempt}: ${r.job.key} did not finish in ${attemptTimeoutMs / 1000}s — cancelled\n${dump}`);
+      nextPending.push(r.job);
+    }
+    pending = nextPending;
+  }
+
+  if (pending.length > 0) {
+    const detail = pending
+      .map((j) => {
+        const attempts = cancelled.get(j.key)!;
+        return `${j.key}: ${attempts.length} attempt(s), none finished\n` +
+          attempts.map((a) => ` attempt ${a.attempt} (${a.executionId}):\n${a.dump}`).join('\n');
+      })
+      .join('\n\n');
+    throw new Error(
+      `${pending.length} workflow(s) did not finish in ${maxAttempts} attempts of ` +
+        `${attemptTimeoutMs / 1000}s each:\n\n${detail}`,
+    );
+  }
+  return outcomes;
+}
+
+// ── Agent workflow inspection ───────────────────────────────────────────
+
+type WfTask = Record<string, unknown>;
+
+function tasksOf(wf: Record<string, unknown>): WfTask[] {
+  return (wf.tasks ?? []) as WfTask[];
+}
+
+/** The agent's own LLM turns (`<agent>_llm__N`), excluding guardrail judge calls. */
+export function agentLlmCalls(
+  wf: Record<string, unknown>,
+  agentName: string,
+): { seq: number; input: Record<string, unknown> }[] {
+  const re = new RegExp(`^${agentName}_llm__\\d+$`);
+  return tasksOf(wf)
+    .filter((t) => t.taskType === 'LLM_CHAT_COMPLETE' && re.test(String(t.referenceTaskName)))
+    .map((t) => ({ seq: Number(t.seq), input: (t.inputData ?? {}) as Record<string, unknown> }));
+}
+
+/** Tool executions (`call_…` refs), with the arguments they ran with and their output. */
+export function toolRuns(
+  wf: Record<string, unknown>,
+): { seq: number; ref: string; args: Record<string, unknown>; output: unknown }[] {
+  return tasksOf(wf)
+    .filter((t) => String(t.referenceTaskName).startsWith('call_'))
+    .map((t) => {
+      const args = { ...((t.inputData ?? {}) as Record<string, unknown>) };
+      for (const k of Object.keys(args)) if (k.startsWith('_agent_') || k === 'method') delete args[k];
+      return { seq: Number(t.seq), ref: String(t.referenceTaskName), args, output: t.outputData };
+    });
+}
+
+export interface GuardrailCheck {
+  seq: number;
+  ref: string;
+  passed: boolean;
+  onFail: string;
+  fixedOutput: unknown;
+  /** The text the guardrail evaluated. */
+  content: string;
+}
+
+/**
+ * Guardrail verdicts: the INLINE tasks whose `outputData.result.passed` is a
+ * boolean. `content` is what was checked — the verdict task's own input
+ * (regex), its `_worker` task's input (custom), or its `_llm` judge call's
+ * prompt (LLM).
+ */
+export function guardrailChecks(wf: Record<string, unknown>): GuardrailCheck[] {
+  const tasks = tasksOf(wf);
+  const byRef = new Map(tasks.map((t) => [String(t.referenceTaskName), t]));
+  const checks: GuardrailCheck[] = [];
+  for (const t of tasks) {
+    const ref = String(t.referenceTaskName);
+    const result = (t.outputData as Record<string, unknown> | undefined)?.result as
+      | Record<string, unknown>
+      | undefined;
+    if (t.taskType !== 'INLINE' || !ref.includes('guardrail') || typeof result?.passed !== 'boolean') {
+      continue;
+    }
+    const input = (t.inputData ?? {}) as Record<string, unknown>;
+    let content: unknown = input.content;
+    if (content === undefined) {
+      const worker = byRef.get(ref.replace(/__(\d+)$/, '_worker__$1'));
+      const judge = byRef.get(ref.replace(/__(\d+)$/, '_llm__$1'));
+      content = (worker?.inputData as Record<string, unknown> | undefined)?.content ?? judgedText(judge);
+    }
+    checks.push({
+      seq: Number(t.seq),
+      ref,
+      passed: result.passed,
+      onFail: String(result.on_fail ?? ''),
+      fixedOutput: result.fixed_output,
+      content: typeof content === 'string' ? content : JSON.stringify(content),
+    });
+  }
+  return checks;
+}
+
+/**
+ * The text an LLM guardrail judged: its judge call's user messages, minus the
+ * server's trailing "Formatting instruction" message (the policy is the system
+ * message).
+ */
+function judgedText(judge: WfTask | undefined): string {
+  const messages = ((judge?.inputData as Record<string, unknown> | undefined)?.messages ?? []) as {
+    role?: string;
+    message?: string;
+  }[];
+  return messages
+    .filter((m) => m.role === 'user' && !String(m.message).startsWith('Formatting instruction:'))
+    .map((m) => String(m.message))
+    .join('\n');
+}
+
+/** The workflow's final answer as text (`output.result`, or the whole output). */
+export function workflowOutputText(wf: Record<string, unknown>): string {
+  const out = wf.output as Record<string, unknown> | undefined;
+  if (!out) return '';
+  const r = out.result;
+  if (typeof r === 'string') return r;
+  return JSON.stringify(r ?? out);
+}
