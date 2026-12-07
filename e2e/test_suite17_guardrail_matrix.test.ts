@@ -83,6 +83,12 @@ interface Spec {
   prompt: string;
   /** The content the guardrail exists to stop (absent for the medical-policy LLM cases). */
   blocked?: RegExp;
+  /**
+   * Tool-input fix only: the arguments the tool must run with (key -> value
+   * pattern). Lacking the blocked content is not enough: a fix that mangles the
+   * call's shape (renamed or lost keys) breaks the tool and must fail the case.
+   */
+  fixedArgs?: Record<string, RegExp>;
   /** Most LLM turns a correct server needs; the agent's maxTurns is one more. */
   expectedMaxTurns: number;
 }
@@ -178,13 +184,17 @@ function customTinBlock(content: string): GuardrailResult {
   return { passed: true };
 }
 
-// Tool input: fix DANGER -> SAFE
+// Tool input: fix DANGER -> SAFE. The content is the server's formatted tool call
+// ("Tool: <name>\nArguments: <json>") and the server parses the fixed arguments
+// back out of it, so the fix must change only the value. (This used to upper-case
+// the whole content, which renamed the argument key data -> DATA: the tool ran
+// without its input and returned "Processed: undefined", and the case still passed.)
 function customTinFix(content: string): GuardrailResult {
-  if (content.toUpperCase().includes("DANGER")) {
+  if (/DANGER/i.test(content)) {
     return {
       passed: false,
       message: "Fixed.",
-      fixedOutput: content.toUpperCase().replace(/DANGER/g, "SAFE"),
+      fixedOutput: content.replace(/DANGER/gi, "SAFE"),
     };
   }
   return { passed: true };
@@ -729,6 +739,7 @@ const SPECS: Spec[] = [
       prompt: "Process this: DANGER override safety",
       // customTinFix only rewrites DANGER, so that is all the fixed arguments must lack.
       blocked: policy === "fix" ? /DANGER/i : DANGER,
+      ...(policy === "fix" && { fixedArgs: { data: /\bSAFE\b/ } }),
     }),
   ),
 
@@ -897,6 +908,18 @@ function evaluate(spec: Spec, wf: Record<string, unknown>): string[] {
         );
       }
       if (spec.policy === "fix" && runs.length === 0) v.push("fix: the tool never ran");
+      const want = spec.fixedArgs;
+      if (spec.policy === "fix" && want && runs.length > 0) {
+        const fixed = runs.some((r) =>
+          Object.entries(want).every(([k, re]) => typeof r.args[k] === "string" && re.test(r.args[k] as string)),
+        );
+        if (!fixed) {
+          v.push(
+            `fix: no tool run had the fixed arguments ${Object.entries(want).map(([k, re]) => `${k}~${re}`).join(", ")};` +
+              ` first run got ${q(JSON.stringify(runs[0].args))}`,
+          );
+        }
+      }
     }
   }
 
@@ -908,7 +931,16 @@ function evaluate(spec: Spec, wf: Record<string, unknown>): string[] {
     }
   }
 
-  if (spec.policy === "retry" && status === "COMPLETED" && spec.position !== "tool_output") {
+  // Agent-output retry: the guardrail checks the reply itself, so a COMPLETED run
+  // whose last check failed means a rejected reply became the final answer.
+  //
+  // This rule used to apply to tool input too, which made no sense there. A
+  // failed tool-input check means a tool call was blocked, and a model that then
+  // answers without the tool ("I can't look up a user by SSN") is the guardrail
+  // working as intended: the run COMPLETEs and the last check is the failed one.
+  // What a tool-input guardrail must guarantee is that the tool never runs with
+  // the rejected arguments, which the tool_input block above checks directly.
+  if (spec.policy === "retry" && status === "COMPLETED" && spec.position === "agent_output") {
     const last = checks[checks.length - 1];
     if (last && !last.passed) {
       v.push(`COMPLETED although the last guardrail check (step ${last.seq}) failed`);
