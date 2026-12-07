@@ -1473,6 +1473,56 @@ describe("V2 task chaining", () => {
     // First update was for the FAILED task, second for COMPLETED
     expect(mockUpdateTask).toHaveBeenCalledTimes(2);
   });
+
+  test("Should run a chained task handed back while polling stops, then stop claiming", async () => {
+    const mockClient = createMockClient();
+    const executionOrder: string[] = [];
+
+    const args: RunnerArgs = {
+      worker: {
+        taskDefName: "test",
+        execute: async (task) => {
+          executionOrder.push(task.taskId as string);
+          return { outputData: {}, status: "COMPLETED" };
+        },
+      },
+      options: {
+        pollInterval: 10,
+        domain: "",
+        concurrency: 1,
+        workerID: "worker-id",
+      },
+      logger: mockLogger,
+      client: mockClient,
+    };
+
+    const task1: Task = { taskId: "task-1", workflowInstanceId: "wf-1", status: "IN_PROGRESS", inputData: {} };
+    const task2: Task = { taskId: "task-2", workflowInstanceId: "wf-2", status: "IN_PROGRESS", inputData: {} };
+
+    (TaskResource.batchPoll as jest.MockedFunction<typeof TaskResource.batchPoll>)
+      .mockResolvedValueOnce({ data: [task1] } as Awaited<ReturnType<typeof TaskResource.batchPoll>>)
+      .mockResolvedValue({ data: [] } as unknown as Awaited<ReturnType<typeof TaskResource.batchPoll>>);
+
+    const runner = new TaskRunner(args);
+    activeRunners.push(runner);
+
+    // The runner stops while task-1's update is in flight; the server has already
+    // assigned task-2 to this runner in the same response.
+    const mockUpdateV2 = TaskResource.updateTaskV2 as jest.MockedFunction<typeof TaskResource.updateTaskV2>;
+    mockUpdateV2.mockImplementationOnce((async () => {
+      void runner.stopPolling();
+      return { data: task2, error: undefined, response: { status: 200, ok: true } };
+    }) as unknown as typeof TaskResource.updateTaskV2);
+
+    runner.startPolling();
+    await new Promise((r) => setTimeout(() => r(true), 300));
+
+    // task-2 was assigned to this runner, so it must run, not be dropped
+    expect(executionOrder).toEqual(["task-1", "task-2"]);
+    // A stopped runner reports through the legacy endpoint, which assigns no next task
+    expect(mockUpdateV2).toHaveBeenCalledTimes(1);
+    expect(TaskResource.updateTask).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("v5/v4 backend detection", () => {
