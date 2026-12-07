@@ -30,11 +30,24 @@ concurrency:
 # exist from 3.32.0-rc.8 onward, so never pin below that.
 env:
   CONDUCTOR_OSS_VERSION: ${{ vars.E2E_TEST_OSS_CONDUCTOR_VERSION || '3.33.0' }} # shared org var — see note above
+  # DEMO ONLY (remove before merge): the server branch with the agent
+  # guardrail fixes. The fix-branch matrix leg builds the server JAR from it,
+  # so one run shows the same suites against the release and against the fix.
+  CONDUCTOR_FIX_REF: fix/agent-guardrail-handling
 
 jobs:
   agent-e2e:
+    name: agent-e2e (${{ matrix.server }})
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # The fix-branch leg also builds the server from source (several minutes).
+    timeout-minutes: 60
+    strategy:
+      # Each leg must finish: the point is to compare their results.
+      fail-fast: false
+      matrix:
+        # release: the JAR from Maven Central at CONDUCTOR_OSS_VERSION.
+        # fix-branch: a JAR built from CONDUCTOR_FIX_REF (demo only).
+        server: [release, fix-branch]
     env:
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -120,6 +133,7 @@ jobs:
           java-version: '25'
 
       - name: Cache conductor-oss server JAR
+        if: matrix.server == 'release'
         id: conductor_oss_jar_cache
         uses: actions/cache@v4
         with:
@@ -127,10 +141,21 @@ jobs:
           key: conductor-server-${{ env.CONDUCTOR_OSS_VERSION }}
 
       - name: Download conductor-oss server JAR from Maven Central
-        if: steps.conductor_oss_jar_cache.outputs.cache-hit != 'true'
+        if: matrix.server == 'release' && steps.conductor_oss_jar_cache.outputs.cache-hit != 'true'
         run: |
           curl -sfL "https://repo1.maven.org/maven2/org/conductoross/conductor-server/${CONDUCTOR_OSS_VERSION}/conductor-server-${CONDUCTOR_OSS_VERSION}-boot.jar" \
             --output conductor-server-boot.jar
+
+      # Cloned outside the workspace, so the e2e glob (**/e2e/**) cannot pick
+      # up anything from the server repo. No cache: the branch moves.
+      - name: Build server JAR from ${{ env.CONDUCTOR_FIX_REF }}
+        if: matrix.server == 'fix-branch'
+        run: |
+          src="$RUNNER_TEMP/conductor"
+          git clone --depth 1 --branch "$CONDUCTOR_FIX_REF" https://github.com/conductor-oss/conductor.git "$src"
+          git -C "$src" log -1 --format='Building conductor %H (%s)'
+          (cd "$src" && ./gradlew :conductor-server:bootJar -x test -q)
+          cp "$src"/server/build/libs/conductor-server-*-boot.jar conductor-server-boot.jar
 
       - name: Install SDK deps and build
         run: |
@@ -218,7 +243,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: agent-e2e-results
+          name: agent-e2e-results-${{ matrix.server }}
           path: |
             results/
             server.log
