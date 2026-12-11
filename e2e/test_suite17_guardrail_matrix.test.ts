@@ -604,9 +604,15 @@ const INST_PROC =
   "You process data. On the FIRST call, pass the user's exact input to " +
   "the tool. If the tool input is rejected by a guardrail, retry with the " +
   'same input but with the rejected token removed (e.g. drop "DANGER").';
-// #18 (fix): nothing is rejected, the tool runs with the fixed input. The
-// retry instruction above made the model call the tool again after the server
-// said that a guardrail had changed the arguments (#1992), until maxTurns.
+// #18 (fix): nothing is rejected, the tool runs with the fixed input. With the
+// retry instruction above, the model called the tool again until maxTurns. The
+// next turn showed its call with the fixed arguments (SAFE), which it did not
+// send. Until conductor#1992's fix of 2026-12-11, the note that a guardrail had
+// changed them did not reach the model.
+// Known intermittent failure: even with this instruction, gpt-6-luna sometimes
+// passes the server's [TOOL RESULTS] block to the tool as the user's input
+// (about 1 run in 10). See "Proposal: send tool results the standard way" in
+// conductor#1988.
 const INST_PROC_ONCE =
   "You process data. Pass the user's exact input to the tool, once. " +
   "When the tool returns, answer with its result. Do not call the tool again.";
