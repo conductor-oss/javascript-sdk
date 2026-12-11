@@ -527,12 +527,20 @@ export function agentLlmCalls(
     .map((t) => ({ seq: Number(t.seq), input: (t.inputData ?? {}) as Record<string, unknown> }));
 }
 
-/** Tool executions (`call_…` refs), with the arguments they ran with and their output. */
+/**
+ * Tool executions, with the arguments they ran with and their output. A tool task's reference is
+ * the provider's call id (`call_…` from OpenAI, `toolu_…` from Anthropic), so match the
+ * `_agent_tool_name` input that the server gives every tool task, whatever the provider.
+ */
 export function toolRuns(
   wf: Record<string, unknown>,
 ): { seq: number; ref: string; args: Record<string, unknown>; output: unknown }[] {
   return tasksOf(wf)
-    .filter((t) => String(t.referenceTaskName).startsWith('call_'))
+    .filter(
+      (t) =>
+        String(t.referenceTaskName).startsWith('call_') ||
+        '_agent_tool_name' in ((t.inputData ?? {}) as Record<string, unknown>),
+    )
     .map((t) => {
       const args = { ...((t.inputData ?? {}) as Record<string, unknown>) };
       for (const k of Object.keys(args)) if (k.startsWith('_agent_') || k === 'method') delete args[k];
