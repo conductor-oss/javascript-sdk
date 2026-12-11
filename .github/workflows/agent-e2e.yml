@@ -50,14 +50,15 @@ jobs:
         # pr-1977: a JAR built from CONDUCTOR_FIX_REF (demo only).
         # ccor-13801: a JAR built from main plus every functional CCOR-13801
         #   PR, merged in the job (demo only, .github/scripts/build-ccor-13801-server.sh).
-        # llm: the provider of the agents' model. The anthropic leg runs only the
-        #   guardrail suites: an Anthropic agent gets its own tool calls back only
-        #   with conductor-oss/conductor#2023, and the other suites assume OpenAI.
+        # llm: the provider of the agents' model. The anthropic leg runs every
+        #   suite except 11: its LangGraph agent builds a ChatOpenAI client from
+        #   the agent model. Suites 1 and 7 call OpenAI image/TTS models by name;
+        #   the server has both keys, so they still run.
         include:
           - { server: release, llm: openai, suites: "" }
           - { server: pr-1977, llm: openai, suites: "" }
           - { server: ccor-13801, llm: openai, suites: "" }
-          - { server: ccor-13801, llm: anthropic, suites: "test_suite(8|17|24)_" }
+          - { server: ccor-13801, llm: anthropic, suites: "test_suite(?!11_)" }
     env:
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
