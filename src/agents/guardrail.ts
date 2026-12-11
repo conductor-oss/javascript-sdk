@@ -2,14 +2,16 @@ import type { GuardrailDef, GuardrailResult, Position, OnFail } from "./types.js
 
 /**
  * Reject the one illegal (onFail, position) combination, mirroring the
- * Python SDK's `ValueError`: `onFail="human"` only makes sense for output
- * guardrails — input guardrails are client-side and cannot pause a workflow.
+ * Python SDK's `ValueError`: an agent-level `input` guardrail is client-side
+ * and cannot pause a workflow for a human. A tool guardrail with no position
+ * checks the tool call on the server, and a human may review that call.
  */
-function assertValidOnFailPosition(onFail: OnFail, position: Position): void {
+function assertValidOnFailPosition(onFail: OnFail, position: Position | undefined): void {
   if (onFail === "human" && position === "input") {
     throw new Error(
-      "onFail='human' is only valid for position='output' " +
-        "(input guardrails are client-side and cannot pause a workflow)",
+      "onFail='human' is not valid with position='input' " +
+        "(agent input guardrails are client-side and cannot pause a workflow). " +
+        "For a human review of a tool call, leave position unset.",
     );
   }
 }
@@ -33,7 +35,7 @@ export function guardrail(
   fn: (content: string) => GuardrailResult | Promise<GuardrailResult>,
   options: GuardrailOptions,
 ): GuardrailDef {
-  const position = options.position ?? "output";
+  const position = options.position;
   const onFail = options.onFail ?? "raise";
   assertValidOnFailPosition(onFail, position);
 
@@ -66,7 +68,7 @@ export interface ExternalGuardrailOptions {
  * The task is dispatched to a remote worker.
  */
 guardrail.external = function externalGuardrail(options: ExternalGuardrailOptions): GuardrailDef {
-  const position = options.position ?? "output";
+  const position = options.position;
   const onFail = options.onFail ?? "raise";
   assertValidOnFailPosition(onFail, position);
   return {
@@ -102,7 +104,7 @@ export class RegexGuardrail {
   readonly name: string;
   readonly patterns: string[];
   readonly mode: "block" | "allow";
-  readonly position: Position;
+  readonly position?: Position;
   readonly onFail: OnFail;
   readonly message?: string;
   readonly maxRetries: number;
@@ -111,7 +113,7 @@ export class RegexGuardrail {
     this.name = options.name;
     this.patterns = options.patterns;
     this.mode = options.mode;
-    this.position = options.position ?? "output";
+    this.position = options.position;
     this.onFail = options.onFail ?? "raise";
     assertValidOnFailPosition(this.onFail, this.position);
     this.maxRetries = options.maxRetries ?? 3;
@@ -162,7 +164,7 @@ export class LLMGuardrail {
   readonly name: string;
   readonly model: string;
   readonly policy: string;
-  readonly position: Position;
+  readonly position?: Position;
   readonly onFail: OnFail;
   readonly maxRetries: number;
   readonly maxTokens?: number;
@@ -171,7 +173,7 @@ export class LLMGuardrail {
     this.name = options.name;
     this.model = options.model;
     this.policy = options.policy;
-    this.position = options.position ?? "output";
+    this.position = options.position;
     this.onFail = options.onFail ?? "raise";
     assertValidOnFailPosition(this.onFail, this.position);
     this.maxRetries = options.maxRetries ?? 3;
@@ -259,7 +261,7 @@ export function guardrailsFrom(instance: object): GuardrailDef[] {
     const boundFn = descriptor.value.bind(instance);
 
     const name = metadata.name ?? methodName;
-    const position = metadata.position ?? "output";
+    const position = metadata.position;
     const onFail = metadata.onFail ?? "raise";
     assertValidOnFailPosition(onFail, position);
 
