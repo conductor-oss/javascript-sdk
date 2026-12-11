@@ -38,7 +38,7 @@ env:
 
 jobs:
   agent-e2e:
-    name: agent-e2e (${{ matrix.server }})
+    name: agent-e2e (${{ matrix.server }}${{ matrix.llm == 'anthropic' && ', anthropic' || '' }})
     runs-on: ubuntu-latest
     # The pr-1977 and ccor-13801 legs also build the server from source.
     timeout-minutes: 60
@@ -50,7 +50,14 @@ jobs:
         # pr-1977: a JAR built from CONDUCTOR_FIX_REF (demo only).
         # ccor-13801: a JAR built from main plus every functional CCOR-13801
         #   PR, merged in the job (demo only, .github/scripts/build-ccor-13801-server.sh).
-        server: [release, pr-1977, ccor-13801]
+        # llm: the provider of the agents' model. The anthropic leg runs only the
+        #   guardrail suites: an Anthropic agent gets its own tool calls back only
+        #   with conductor-oss/conductor#2023, and the other suites assume OpenAI.
+        include:
+          - { server: release, llm: openai, suites: "" }
+          - { server: pr-1977, llm: openai, suites: "" }
+          - { server: ccor-13801, llm: openai, suites: "" }
+          - { server: ccor-13801, llm: anthropic, suites: "test_suite(8|17|24)_" }
     env:
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -59,7 +66,10 @@ jobs:
       # known-good fallbacks. The Orkes-Developers OpenAI project only allows
       # the gpt-5.6 / gpt-6 families; gpt-6-luna is OpenAI's replacement for
       # gpt-4o-mini, which shuts down on 2027-01-14.
-      CONDUCTOR_AGENT_LLM_MODEL: ${{ vars.E2E_TEST_OPENAI_MODEL || 'openai/gpt-6-luna' }}
+      # The anthropic leg pins claude-haiku-5-5 for now. TODO: update the org var
+      # E2E_TEST_ANTHROPIC_MODEL (claude-sonnet-4-6), which is likely out of date, and use it here.
+      CONDUCTOR_AGENT_LLM_MODEL: ${{ matrix.llm == 'anthropic' && 'anthropic/claude-haiku-5-5' || (vars.E2E_TEST_OPENAI_MODEL || 'openai/gpt-6-luna') }}
+      E2E_SUITES: ${{ matrix.suites }}
       CONDUCTOR_AGENT_ANTHROPIC_MODEL: ${{ vars.E2E_TEST_ANTHROPIC_MODEL || 'anthropic/claude-sonnet-4-6' }}
       CONDUCTOR_AGENT_JUDGE_MODEL: ${{ vars.E2E_TEST_ANTHROPIC_JUDGE_MODEL || 'claude-sonnet-4-6' }}
       SKIP_IMAGE_GEN: 'true'  # no image models in the Orkes-Developers OpenAI project; dall-e-3 is retired, so re-enabling also needs gpt-image-1
@@ -96,15 +106,20 @@ jobs:
             fi
           }
           # Responses API, as the server uses; 16 is its minimum max_output_tokens.
-          openai_model=${CONDUCTOR_AGENT_LLM_MODEL#openai/}
-          probe "OpenAI $openai_model" https://api.openai.com/v1/responses \
-            -H "authorization: Bearer $OPENAI_API_KEY" \
-            -d "{\"model\":\"$openai_model\",\"input\":\"ping\",\"max_output_tokens\":16,\"reasoning\":{\"effort\":\"none\"}}"
+          # The anthropic leg runs its agents on an Anthropic model, probed below.
+          case "$CONDUCTOR_AGENT_LLM_MODEL" in openai/*)
+            openai_model=${CONDUCTOR_AGENT_LLM_MODEL#openai/}
+            probe "OpenAI $openai_model" https://api.openai.com/v1/responses \
+              -H "authorization: Bearer $OPENAI_API_KEY" \
+              -d "{\"model\":\"$openai_model\",\"input\":\"ping\",\"max_output_tokens\":16,\"reasoning\":{\"effort\":\"none\"}}"
+          esac
           # Every Anthropic model the e2e suites call, derived from the same env
           # vars the suites read so the probe can never drift from them.
           anthropic_model=${CONDUCTOR_AGENT_ANTHROPIC_MODEL#anthropic/}
           judge_model=${CONDUCTOR_AGENT_JUDGE_MODEL#anthropic/}
-          for model in $(printf '%s\n' "$anthropic_model" "$judge_model" | sort -u); do
+          agent_model=""
+          case "$CONDUCTOR_AGENT_LLM_MODEL" in anthropic/*) agent_model=${CONDUCTOR_AGENT_LLM_MODEL#anthropic/} ;; esac
+          for model in $(printf '%s\n' "$anthropic_model" "$judge_model" "$agent_model" | grep . | sort -u); do
             probe "Anthropic $model" https://api.anthropic.com/v1/messages \
               -H "x-api-key: $ANTHROPIC_API_KEY" -H 'anthropic-version: 2023-06-01' \
               -d "{\"model\":\"$model\",\"max_tokens\":5,\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}]}"
@@ -208,7 +223,8 @@ jobs:
           # system-worker pool. Two Jest workers avoid starving long-running
           # workflows, while retaining enough parallelism for this job's
           # 45-minute time budget. Matrix-suite concurrency is intentional.
-          npm run test:agent-e2e -- --maxWorkers=2
+          # E2E_SUITES (a file pattern) limits a leg to some suites; empty runs all.
+          npm run test:agent-e2e -- --maxWorkers=2 ${E2E_SUITES:+"$E2E_SUITES"}
 
       # The uploaded server.log is lost when the run is re-run, and a run
       # killed at timeout-minutes never reports its test failures — keep the
@@ -252,7 +268,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: agent-e2e-results-${{ matrix.server }}
+          name: agent-e2e-results-${{ matrix.server }}${{ matrix.llm == 'anthropic' && '-anthropic' || '' }}
           path: |
             results/
             server.log
