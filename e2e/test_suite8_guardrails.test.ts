@@ -345,7 +345,13 @@ describe('Suite 8: Guardrails', () => {
     const agent = new Agent({
       name: 'e2e_ts_gr_strict',
       model: MODEL,
-      instructions: 'Call strict_tool with the text provided.',
+      // The guardrail checks the tool's result (position output). A failed
+      // result check gives the model a blocked result; the tool does not run
+      // again by itself. So the model must call again for the guardrail to
+      // fail a second time and escalate (maxRetries 1).
+      instructions:
+        'Call strict_tool with the text provided. If its result is blocked, ' +
+        'call strict_tool again with the same text. Try at most 3 times.',
       tools: [strictTool],
     });
 

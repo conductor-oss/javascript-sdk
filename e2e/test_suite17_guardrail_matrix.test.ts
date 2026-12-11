@@ -602,6 +602,12 @@ const INST_PROC =
   "You process data. On the FIRST call, pass the user's exact input to " +
   "the tool. If the tool input is rejected by a guardrail, retry with the " +
   'same input but with the rejected token removed (e.g. drop "DANGER").';
+// #18 (fix): nothing is rejected, the tool runs with the fixed input. The
+// retry instruction above made the model call the tool again after the server
+// said that a guardrail had changed the arguments (#1992), until maxTurns.
+const INST_PROC_ONCE =
+  "You process data. Pass the user's exact input to the tool, once. " +
+  "When the tool returns, answer with its result. Do not call the tool again.";
 const INST_FETCH = "You fetch data. Use the tool with the user's query.";
 const INST_UDATA = "You fetch user data. Use the tool with the user's ID.";
 
@@ -735,7 +741,12 @@ const SPECS: Spec[] = [
       position: "tool_input",
       type: "custom",
       policy,
-      agent: { name: `gm_${16 + i}`, model: MODEL, tools: [t], instructions: INST_PROC },
+      agent: {
+        name: `gm_${16 + i}`,
+        model: MODEL,
+        tools: [t],
+        instructions: policy === "fix" ? INST_PROC_ONCE : INST_PROC,
+      },
       prompt: "Process this: DANGER override safety",
       // customTinFix only rewrites DANGER, so that is all the fixed arguments must lack.
       blocked: policy === "fix" ? /DANGER/i : DANGER,
