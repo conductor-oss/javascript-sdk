@@ -1,6 +1,7 @@
 import { describe, it, expect } from "@jest/globals";
 import { z } from "zod";
 import { AgentConfigSerializer } from "../serializer.js";
+import { RegexGuardrail } from "../guardrail.js";
 import { Agent, PromptTemplate, scatterGather } from "../agent.js";
 import type { CallbackHandler, TerminationCondition, HandoffCondition } from "../agent.js";
 import {
@@ -442,6 +443,31 @@ describe("serializeAgent() — guardrails", () => {
     const guards = config.guardrails as Record<string, unknown>[];
     expect(guards).toHaveLength(1);
     expect(guards[0]).toEqual(guard);
+  });
+
+  it("omits an unset position so the server picks it by where the guardrail is attached", () => {
+    const unset = new RegexGuardrail({ name: "no_rm", patterns: ["rm -rf"] });
+    const shell = tool(async (_args: { command: string }) => "ran", {
+      name: "shell",
+      description: "Run a command",
+      inputSchema: { type: "object", properties: { command: { type: "string" } } },
+      guardrails: [unset],
+    });
+    const a = new Agent({ name: "test", tools: [shell], guardrails: [unset] });
+    const config = serializer.serializeAgent(a);
+
+    const agentGuard = (config.guardrails as Record<string, unknown>[])[0];
+    expect(agentGuard).not.toHaveProperty("position");
+    const toolConfig = (config.tools as Record<string, unknown>[])[0];
+    const toolGuard = (toolConfig.guardrails as Record<string, unknown>[])[0];
+    expect(toolGuard).not.toHaveProperty("position");
+  });
+
+  it("sends an explicit position as given", () => {
+    const resultCheck = new RegexGuardrail({ name: "no_ssn", patterns: ["\\d{3}-\\d{2}"], position: "output" });
+    const a = new Agent({ name: "test", guardrails: [resultCheck] });
+    const config = serializer.serializeAgent(a);
+    expect((config.guardrails as Record<string, unknown>[])[0].position).toBe("output");
   });
 });
 

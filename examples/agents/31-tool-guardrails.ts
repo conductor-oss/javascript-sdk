@@ -4,8 +4,9 @@
  * Demonstrates a guardrail attached to a specific tool that blocks dangerous
  * inputs (like SQL injection) before the tool function executes.
  *
- * Tool guardrails run inside the tool worker, before (position="input") or
- * after (position="output") the tool function itself.
+ * The server runs tool guardrails: position "input" (or no position) checks the
+ * tool call before the tool runs; position "output" checks what the tool
+ * returned, after it ran.
  *
  * Requirements:
  *   - Conductor server with LLM support

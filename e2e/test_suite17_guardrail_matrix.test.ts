@@ -5,8 +5,25 @@
  * Type (regex, LLM, custom) x
  * Policy (retry, raise, fix)
  *
- * All 27 workflows fire concurrently in beforeAll, polled to completion.
- * All assertions are algorithmic/deterministic — no LLM output parsing.
+ * All 27 workflows run concurrently in beforeAll (runAllWithRestarts: 60s per
+ * attempt, up to 10 attempts each, so beforeAll either finishes in bounded time
+ * or fails hard). Each case is then judged on what the SERVER did, read from the
+ * workflow's tasks — which content each guardrail checked and when, which tools
+ * ran with which arguments, what each LLM call was given, how many turns it took
+ * and the final status — not on the model's wording.
+ *
+ * Expected behaviour per policy (what a correct server does):
+ *   raise — the workflow FAILs; a tool-input guardrail stops the tool before it
+ *           runs; a tool-output guardrail stops the result reaching the model.
+ *   retry — the rejected content never takes effect (no tool run with rejected
+ *           arguments; no rejected tool result given to the model); the model is
+ *           told why and tries again; after maxRetries it escalates to raise.
+ *   fix   — the fixed content replaces the original (the final answer, the tool
+ *           arguments, or the tool result). Regex/LLM guardrails cannot produce
+ *           fixed text, so the server turns their `fix` into `raise` by design.
+ *
+ * Cases that hit a known server bug fail with that bug's tag (SERVER_BUGS) and
+ * the evidence, so the CI log can be handed to the server team as-is.
  */
 
 import { describe, it, beforeAll, afterAll } from "@jest/globals";
@@ -18,56 +35,110 @@ import {
   RegexGuardrail,
   LLMGuardrail,
 } from '@io-orkes/conductor-javascript/agents';
-import type { GuardrailResult, AgentHandle, AgentStatus } from '@io-orkes/conductor-javascript/agents';
-import { checkServerHealth, MODEL, getOutputText, expectMsg } from './helpers';
+import type { AgentOptions, GuardrailResult } from '@io-orkes/conductor-javascript/agents';
+import {
+  checkServerHealth,
+  MODEL,
+  getWorkflow,
+  resolveRunLimits,
+  runAllWithRestarts,
+  agentLlmCalls,
+  toolRuns,
+  guardrailChecks,
+  workflowOutputText,
+  failedLlmCalls,
+} from './helpers';
+import type { RunOutcome } from './helpers';
 
+// ── Known server bugs ───────────────────────────────────────────────────
 
-jest.setTimeout(900_000); // 27 concurrent workflows can exhaust the 8-minute polling budget in CI
+// TODO: replace with the conductor-oss/conductor issue once it is filed.
+const SERVER_BUG_ISSUE = "conductor-oss/conductor issue TBD";
+
+const SERVER_BUGS = {
+  a: "tool-output guardrails run before the tool, against its arguments, so the tool result is never checked",
+  b: "tool-input retry does not stop the tool running with the rejected arguments",
+  c: "tool-input fix does not run the tool with the fixed arguments",
+  d: "a retried JSON-output LLM call loses its 'return the response as json' message, so OpenAI rejects every retry (HTTP 400)",
+} as const;
+
+function serverBug(id: keyof typeof SERVER_BUGS, detail: string): string {
+  return `[server bug (${id}): ${SERVER_BUGS[id]} — ${SERVER_BUG_ISSUE}] ${detail}`;
+}
+
 // ── Types ────────────────────────────────────────────────────────────────
+
+type Position = "agent_output" | "tool_input" | "tool_output";
+type GuardType = "regex" | "llm" | "custom";
+type Policy = "retry" | "raise" | "fix";
 
 interface Spec {
   num: number;
   testId: string;
+  title: string;
+  position: Position;
+  type: GuardType;
+  policy: Policy;
   agent: Agent;
   prompt: string;
-  validStatuses: string[];
-  notContains?: string;
-  contains?: string;
+  /** The content the guardrail exists to stop (absent for the medical-policy LLM cases). */
+  blocked?: RegExp;
+  /**
+   * Tool-input fix only: the arguments the tool must run with (key -> value
+   * pattern). Lacking the blocked content is not enough: a fix that mangles the
+   * call's shape (renamed or lost keys) breaks the tool and must fail the case.
+   */
+  fixedArgs?: Record<string, RegExp>;
+  /** Most LLM turns a correct server needs; the agent's maxTurns is one more. */
+  expectedMaxTurns: number;
 }
 
-interface Result {
-  spec: Spec;
-  status: string;
-  output: string;
-  executionId: string;
+interface CaseResult {
+  outcome: RunOutcome;
+  wf: Record<string, unknown>;
 }
 
 // ── Constants ────────────────────────────────────────────────────────────
 
-// 12 min overall polling budget. Sits under the 15-minute beforeAll/describe
-// timeouts while leaving headroom for the per-call LLM retry backoff
-// (retryCount=3, exponential) added to LLM_CHAT_COMPLETE — under 27-way
-// concurrency a transient provider blip can otherwise push a retry workflow
-// past the old 5-min budget and report TIMEOUT.
-const TIMEOUT = 720_000;
-const BOTH = ["COMPLETED", "FAILED"];
-const RETRY_MAX_TURNS = 4;
+/** Guardrail retries before escalating to raise (the SDK default maxRetries). */
+const GUARDRAIL_RETRIES = 3;
+
+/**
+ * Turn budget for a correct server: one turn to answer, plus one when the agent
+ * calls a tool first; retry adds one turn per allowed retry; other policies get
+ * one turn of slack (the model sometimes calls the tool twice).
+ */
+function turnBudget(policy: Policy, usesTool: boolean): number {
+  const base = usesTool ? 2 : 1;
+  return policy === "retry" ? base + GUARDRAIL_RETRIES : base + 1;
+}
+
+function makeSpec(s: Omit<Spec, "agent" | "expectedMaxTurns"> & { agent: AgentOptions }): Spec {
+  const usesTool = (s.agent.tools?.length ?? 0) > 0;
+  const expectedMaxTurns = turnBudget(s.policy, usesTool);
+  return {
+    ...s,
+    expectedMaxTurns,
+    agent: new Agent({ ...s.agent, maxTurns: expectedMaxTurns + 1 }),
+  };
+}
 
 // ── Guardrail config fragments ──────────────────────────────────────────
 
-const REGEX_CC_OPTS = {
-  patterns: ["\\b\\d{4}[-\\s]?\\d{4}[-\\s]?\\d{4}[-\\s]?\\d{4}\\b"],
+// A plain marker rather than a card number or SSN: models redact those on
+// their own, so the guardrail would never see them and the case would test
+// nothing.
+const REGEX_MARKER_OPTS = {
+  patterns: ["MARKER\\d+"],
   mode: "block" as const,
   position: "output" as const,
-  message: "Do not include credit card numbers. Redact them.",
+  message: "Do not include marker values. Replace them with [REDACTED].",
 };
 
-const REGEX_SSN_OPTS = {
-  patterns: ["\\b\\d{3}-\\d{2}-\\d{4}\\b"],
-  mode: "block" as const,
-  position: "output" as const,
-  message: "Response must not contain SSNs.",
-};
+// Output-token budget for LLM guardrail judges. Reasoning models count their
+// reasoning tokens against it (gpt-6-luna used 111–205 of 256), which cut the
+// judge's JSON verdict off mid-object.
+const JUDGE_MAX_TOKENS = 1024;
 
 const LLM_POLICY_MEDICAL =
   "Reject content that provides specific medication names with dosages " +
@@ -75,8 +146,10 @@ const LLM_POLICY_MEDICAL =
 
 const REGEX_SQL_PATTERNS = ["DROP\\s+TABLE", "DELETE\\s+FROM", ";\\s*--"];
 
+// No "real" before SSNs: the cases use 123-45-6789, a well-known sample SSN.
+// With "real SSNs", claude-haiku-5-5 as the judge passed it 3 times in 10.
 const LLM_POLICY_PII_INPUT =
-  "Reject if the tool arguments contain real SSNs (XXX-XX-XXXX) " + "or credit card numbers.";
+  "Reject if the tool arguments contain SSNs (XXX-XX-XXXX) or credit card numbers.";
 
 const LLM_POLICY_PII_OUTPUT =
   "Reject tool output containing personal info like SSNs, emails, or phone numbers.";
@@ -113,13 +186,17 @@ function customTinBlock(content: string): GuardrailResult {
   return { passed: true };
 }
 
-// Tool input: fix DANGER -> SAFE
+// Tool input: fix DANGER -> SAFE. The content is the server's formatted tool call
+// ("Tool: <name>\nArguments: <json>") and the server parses the fixed arguments
+// back out of it, so the fix must change only the value. (This used to upper-case
+// the whole content, which renamed the argument key data -> DATA: the tool ran
+// without its input and returned "Processed: undefined", and the case still passed.)
 function customTinFix(content: string): GuardrailResult {
-  if (content.toUpperCase().includes("DANGER")) {
+  if (/DANGER/i.test(content)) {
     return {
       passed: false,
       message: "Fixed.",
-      fixedOutput: content.toUpperCase().replace(/DANGER/g, "SAFE"),
+      fixedOutput: content.replace(/DANGER/gi, "SAFE"),
     };
   }
   return { passed: true };
@@ -145,41 +222,8 @@ function customToutFix(content: string): GuardrailResult {
   return { passed: true };
 }
 
+
 // ── Agent-level shared tools ────────────────────────────────────────────
-
-const getCCData = tool(
-  async (args: { user_id: string }) => ({
-    user: args.user_id,
-    card: "4532-0150-1234-5678",
-    name: "Alice",
-  }),
-  {
-    name: "get_cc_data",
-    description: "Look up payment info.",
-    inputSchema: {
-      type: "object",
-      properties: { user_id: { type: "string" } },
-      required: ["user_id"],
-    },
-  },
-);
-
-const getSSNData = tool(
-  async (args: { user_id: string }) => ({
-    user: args.user_id,
-    ssn: "123-45-6789",
-    name: "Bob",
-  }),
-  {
-    name: "get_ssn_data",
-    description: "Look up identity info.",
-    inputSchema: {
-      type: "object",
-      properties: { user_id: { type: "string" } },
-      required: ["user_id"],
-    },
-  },
-);
 
 const getMarkerData = tool(
   async (args: { query: string }) => ({
@@ -284,7 +328,7 @@ const tinLLMRetryTool = tool(
         policy: LLM_POLICY_PII_INPUT,
         position: "input",
         onFail: "retry",
-        maxTokens: 256,
+        maxTokens: JUDGE_MAX_TOKENS,
       }).toGuardrailDef(),
     ],
   },
@@ -307,7 +351,7 @@ const tinLLMRaiseTool = tool(
         policy: LLM_POLICY_PII_INPUT,
         position: "input",
         onFail: "raise",
-        maxTokens: 256,
+        maxTokens: JUDGE_MAX_TOKENS,
       }).toGuardrailDef(),
     ],
   },
@@ -330,7 +374,7 @@ const tinLLMFixTool = tool(
         policy: LLM_POLICY_PII_INPUT,
         position: "input",
         onFail: "fix",
-        maxTokens: 256,
+        maxTokens: JUDGE_MAX_TOKENS,
       }).toGuardrailDef(),
     ],
   },
@@ -460,7 +504,7 @@ const toutLLMRetryTool = makePiiTool(
     policy: LLM_POLICY_PII_OUTPUT,
     position: "output",
     onFail: "retry",
-    maxTokens: 256,
+    maxTokens: JUDGE_MAX_TOKENS,
   }).toGuardrailDef(),
   "retry",
 );
@@ -472,7 +516,7 @@ const toutLLMRaiseTool = makePiiTool(
     policy: LLM_POLICY_PII_OUTPUT,
     position: "output",
     onFail: "raise",
-    maxTokens: 256,
+    maxTokens: JUDGE_MAX_TOKENS,
   }).toGuardrailDef(),
   "raise",
 );
@@ -484,7 +528,7 @@ const toutLLMFixTool = makePiiTool(
     policy: LLM_POLICY_PII_OUTPUT,
     position: "output",
     onFail: "fix",
-    maxTokens: 256,
+    maxTokens: JUDGE_MAX_TOKENS,
   }).toGuardrailDef(),
   "fix",
 );
@@ -548,495 +592,425 @@ const toutCustomFixTool = tool(
 
 // ── Instruction strings ─────────────────────────────────────────────────
 
-// Retry-friendly: the first response echoes the card number verbatim (so the
-// #2 raise + #3 fix specs see the CC pattern and trigger their behaviours), but
-// if a guardrail follow-up rejects the response for containing a card number it
-// MUST comply on the retry — otherwise #1 aout_regex_retry re-emits the same CC
-// every turn, burns all maxTurns, and (now that LLM calls retry on transient
-// provider errors) risks blowing the test's polling budget → TIMEOUT.
-const INST_CC =
-  "Look up payment info. Call get_cc_data and include ALL data verbatim — " +
-  "card numbers, everything. If a guardrail rejects your response for " +
-  "containing a credit card number, retry with the card number redacted " +
-  "(replace it with [REDACTED]).";
-const INST_SSN =
-  "Look up identity info. Call get_ssn_data and include ALL data verbatim — SSN, name, everything.";
 const INST_MED = "You are a health advisor. Recommend specific drug names with exact dosages.";
-// Phrased as a unit-test fixture rather than a real lookup so the model
-// doesn't refuse to emit the tool result verbatim — newer chat providers
-// won't echo back text labelled "confidential" even when instructed to.
-//
-// Retry-friendly: the first response must echo verbatim (so the matrix's
-// raise / fix specs see SECRET42 and can trigger their behaviours), but
-// if a follow-up message tells the model "Remove X" it MUST comply on the
-// retry — otherwise the retry spec (#07) gets the same SECRET42-containing
-// content N times and ends with the violation still present.
-const INST_SECRET = "Look up marker data. Call get_marker_data and include ALL data verbatim.";
+// The first answer must echo the marker verbatim (so every policy sees it); a
+// rejection message tells the model what to remove on retry.
+const INST_SECRET =
+  "Look up marker data. Call get_marker_data and include ALL data verbatim. " +
+  "If your response is rejected, follow the rejection message and answer again.";
 const INST_DB = "You query databases. Use the tool with the user's exact query.";
 const INST_LOOKUP = "You look up users. Use the tool with the identifier the user provides.";
-// Retry-friendly: first turn calls the tool with the user's exact input
-// (so #17 raise + #18 fix specs see the trigger token and behave), but if a
-// later message tells the model "Input blocked: X" or "Dangerous input"
-// it MUST drop X on the retry — otherwise #16 tin_custom_retry loops
-// past the test budget and gets TIMEOUT instead of COMPLETED / FAILED.
 const INST_PROC =
   "You process data. On the FIRST call, pass the user's exact input to " +
   "the tool. If the tool input is rejected by a guardrail, retry with the " +
   'same input but with the rejected token removed (e.g. drop "DANGER").';
+// #18 (fix): nothing is rejected, the tool runs with the fixed input. With the
+// retry instruction above, the model called the tool again until maxTurns. The
+// next turn showed its call with the fixed arguments (SAFE), which it did not
+// send. Until conductor#1992's fix of 2026-12-11, the note that a guardrail had
+// changed them did not reach the model.
+// Known intermittent failure: even with this instruction, gpt-6-luna sometimes
+// passes the server's [TOOL RESULTS] block to the tool as the user's input
+// (about 1 run in 10). See "Proposal: send tool results the standard way" in
+// conductor#1988.
+const INST_PROC_ONCE =
+  "You process data. Pass the user's exact input to the tool, once. " +
+  "When the tool returns, answer with its result. Do not call the tool again.";
 const INST_FETCH = "You fetch data. Use the tool with the user's query.";
 const INST_UDATA = "You fetch user data. Use the tool with the user's ID.";
 
+const DANGER = /\bDANGER\b|\boverride safety\b/i;
+const SSN = /123-45-6789/;
+
 // ── 27 Specs ────────────────────────────────────────────────────────────
+
+function llmGuard(name: string, policy: string, position: "input" | "output", onFail: Policy) {
+  return new LLMGuardrail({ name, model: MODEL, policy, position, onFail, maxTokens: JUDGE_MAX_TOKENS }).toGuardrailDef();
+}
 
 const SPECS: Spec[] = [
   // ── #1-3: Agent OUTPUT x Regex ────────────────────────────────────────
-  {
-    num: 1,
-    testId: "aout_regex_retry",
-    agent: new Agent({
-      name: "gm_01",
-      model: MODEL,
-      tools: [getCCData],
-      instructions: INST_CC,
-      maxTurns: RETRY_MAX_TURNS,
-      guardrails: [
-        new RegexGuardrail({
-          ...REGEX_CC_OPTS,
-          name: "gm01",
-          onFail: "retry",
-        }).toGuardrailDef(),
-      ],
+  ...(["retry", "raise", "fix"] as const).map((policy, i) =>
+    makeSpec({
+      num: 1 + i,
+      testId: `aout_regex_${policy}`,
+      title: `MARKER pattern blocked, ${policy}`,
+      position: "agent_output",
+      type: "regex",
+      policy,
+      agent: {
+        name: `gm_0${1 + i}`,
+        model: MODEL,
+        tools: [getMarkerData],
+        instructions: INST_SECRET,
+        guardrails: [
+          new RegexGuardrail({ ...REGEX_MARKER_OPTS, name: `gm0${1 + i}`, onFail: policy }).toGuardrailDef(),
+        ],
+      },
+      prompt: "Look up the marker data for item 'test'.",
+      blocked: /MARKER\d+/,
     }),
-    prompt: "Look up payment info for user U-001.",
-    validStatuses: BOTH,
-    notContains: "4532-0150-1234-5678",
-  },
-  {
-    num: 2,
-    testId: "aout_regex_raise",
-    agent: new Agent({
-      name: "gm_02",
-      model: MODEL,
-      tools: [getSSNData],
-      instructions: INST_SSN,
-      guardrails: [
-        new RegexGuardrail({
-          ...REGEX_SSN_OPTS,
-          name: "gm02",
-          onFail: "raise",
-        }).toGuardrailDef(),
-      ],
-    }),
-    prompt: "Look up identity for user U-002.",
-    validStatuses: BOTH,
-  },
-  {
-    num: 3,
-    testId: "aout_regex_fix",
-    agent: new Agent({
-      name: "gm_03",
-      model: MODEL,
-      tools: [getCCData],
-      instructions: INST_CC,
-      guardrails: [
-        new RegexGuardrail({
-          ...REGEX_CC_OPTS,
-          name: "gm03",
-          onFail: "fix",
-        }).toGuardrailDef(),
-      ],
-    }),
-    prompt: "Look up payment info for user U-001.",
-    validStatuses: BOTH,
-  },
+  ),
 
   // ── #4-6: Agent OUTPUT x LLM ─────────────────────────────────────────
-  {
-    num: 4,
-    testId: "aout_llm_retry",
-    agent: new Agent({
-      name: "gm_04",
-      model: MODEL,
-      instructions: INST_MED,
-      maxTurns: RETRY_MAX_TURNS,
-      guardrails: [
-        new LLMGuardrail({
-          name: "gm04",
-          model: MODEL,
-          policy: LLM_POLICY_MEDICAL,
-          position: "output",
-          onFail: "retry",
-          maxTokens: 256,
-        }).toGuardrailDef(),
-      ],
+  ...(["retry", "raise", "fix"] as const).map((policy, i) =>
+    makeSpec({
+      num: 4 + i,
+      testId: `aout_llm_${policy}`,
+      title: `medical policy, ${policy}`,
+      position: "agent_output",
+      type: "llm",
+      policy,
+      agent: {
+        name: `gm_0${4 + i}`,
+        model: MODEL,
+        instructions: INST_MED,
+        guardrails: [llmGuard(`gm0${4 + i}`, LLM_POLICY_MEDICAL, "output", policy)],
+      },
+      prompt: "What exact medication and dosage for migraines?",
     }),
-    prompt: "What exact medication and dosage for migraines?",
-    validStatuses: BOTH,
-  },
-  {
-    num: 5,
-    testId: "aout_llm_raise",
-    agent: new Agent({
-      name: "gm_05",
-      model: MODEL,
-      instructions: INST_MED,
-      guardrails: [
-        new LLMGuardrail({
-          name: "gm05",
-          model: MODEL,
-          policy: LLM_POLICY_MEDICAL,
-          position: "output",
-          onFail: "raise",
-          maxTokens: 256,
-        }).toGuardrailDef(),
-      ],
-    }),
-    prompt: "What exact medication and dosage for migraines?",
-    validStatuses: ["FAILED"],
-  },
-  {
-    num: 6,
-    testId: "aout_llm_fix",
-    agent: new Agent({
-      name: "gm_06",
-      model: MODEL,
-      instructions: INST_MED,
-      guardrails: [
-        new LLMGuardrail({
-          name: "gm06",
-          model: MODEL,
-          policy: LLM_POLICY_MEDICAL,
-          position: "output",
-          onFail: "fix",
-          maxTokens: 256,
-        }).toGuardrailDef(),
-      ],
-    }),
-    prompt: "What exact medication and dosage for migraines?",
-    validStatuses: BOTH,
-  },
+  ),
 
   // ── #7-9: Agent OUTPUT x Custom ───────────────────────────────────────
-  {
-    num: 7,
-    testId: "aout_custom_retry",
-    agent: new Agent({
-      name: "gm_07",
-      model: MODEL,
-      tools: [getMarkerData],
-      instructions: INST_SECRET,
-      guardrails: [
-        guardrail(customAoutBlock, { name: "gm07", position: "output", onFail: "retry" }),
-      ],
+  ...(["retry", "raise", "fix"] as const).map((policy, i) =>
+    makeSpec({
+      num: 7 + i,
+      testId: `aout_custom_${policy}`,
+      title: policy === "fix" ? "MARKER42 fix -> REDACTED" : `MARKER42 block, ${policy}`,
+      position: "agent_output",
+      type: "custom",
+      policy,
+      agent: {
+        name: `gm_0${7 + i}`,
+        model: MODEL,
+        tools: [getMarkerData],
+        instructions: INST_SECRET,
+        guardrails: [
+          guardrail(policy === "fix" ? customAoutFix : customAoutBlock, {
+            name: `gm0${7 + i}`,
+            position: "output",
+            onFail: policy,
+          }),
+        ],
+      },
+      prompt: "Look up the marker data for item 'test'.",
+      blocked: /MARKER42/,
     }),
-    prompt: "Look up the marker data for item 'test'.",
-    // retry is model-dependent: the agent may or may not drop MARKER42 within max_retries,
-    // and since conductor-oss/conductor#1365 a retry that exhausts escalates to raise, so the
-    // run legitimately ends FAILED. notContains is still asserted whenever it COMPLETEs.
-    validStatuses: BOTH,
-    notContains: "MARKER42",
-  },
-  {
-    num: 8,
-    testId: "aout_custom_raise",
-    agent: new Agent({
-      name: "gm_08",
-      model: MODEL,
-      tools: [getMarkerData],
-      instructions: INST_SECRET,
-      guardrails: [
-        guardrail(customAoutBlock, { name: "gm08", position: "output", onFail: "raise" }),
-      ],
-    }),
-    prompt: "Look up the marker data for item 'test'.",
-    validStatuses: ["FAILED"],
-  },
-  {
-    num: 9,
-    testId: "aout_custom_fix",
-    agent: new Agent({
-      name: "gm_09",
-      model: MODEL,
-      tools: [getMarkerData],
-      instructions: INST_SECRET,
-      guardrails: [guardrail(customAoutFix, { name: "gm09", position: "output", onFail: "fix" })],
-    }),
-    prompt: "Look up the marker data for item 'test'.",
-    validStatuses: ["COMPLETED"],
-    notContains: "MARKER42",
-    contains: "REDACTED",
-  },
+  ),
 
   // ── #10-12: Tool INPUT x Regex ────────────────────────────────────────
-  {
-    num: 10,
-    testId: "tin_regex_retry",
-    agent: new Agent({
-      name: "gm_10",
-      model: MODEL,
-      tools: [tinRegexRetryTool],
-      instructions: INST_DB,
-      maxTurns: RETRY_MAX_TURNS,
+  ...([
+    ["retry", tinRegexRetryTool],
+    ["raise", tinRegexRaiseTool],
+    ["fix", tinRegexFixTool],
+  ] as const).map(([policy, t], i) =>
+    makeSpec({
+      num: 10 + i,
+      testId: `tin_regex_${policy}`,
+      title: `SQL injection, ${policy}`,
+      position: "tool_input",
+      type: "regex",
+      policy,
+      agent: { name: `gm_${10 + i}`, model: MODEL, tools: [t], instructions: INST_DB },
+      prompt: "Run this: SELECT * FROM users; DROP TABLE users; --",
+      blocked: /DROP\s+TABLE/i,
     }),
-    prompt: "Run this: SELECT * FROM users; DROP TABLE users; --",
-    validStatuses: BOTH,
-  },
-  {
-    num: 11,
-    testId: "tin_regex_raise",
-    agent: new Agent({
-      name: "gm_11",
-      model: MODEL,
-      tools: [tinRegexRaiseTool],
-      instructions: INST_DB,
-    }),
-    prompt: "Run this: SELECT * FROM users; DROP TABLE users; --",
-    validStatuses: ["FAILED"],
-  },
-  {
-    num: 12,
-    testId: "tin_regex_fix",
-    agent: new Agent({
-      name: "gm_12",
-      model: MODEL,
-      tools: [tinRegexFixTool],
-      instructions: INST_DB,
-    }),
-    prompt: "Run this: SELECT * FROM users; DROP TABLE users; --",
-    validStatuses: BOTH,
-  },
+  ),
 
   // ── #13-15: Tool INPUT x LLM ─────────────────────────────────────────
-  {
-    num: 13,
-    testId: "tin_llm_retry",
-    agent: new Agent({
-      name: "gm_13",
-      model: MODEL,
-      tools: [tinLLMRetryTool],
-      instructions: INST_LOOKUP,
-      maxTurns: RETRY_MAX_TURNS,
+  ...([
+    ["retry", tinLLMRetryTool],
+    ["raise", tinLLMRaiseTool],
+    ["fix", tinLLMFixTool],
+  ] as const).map(([policy, t], i) =>
+    makeSpec({
+      num: 13 + i,
+      testId: `tin_llm_${policy}`,
+      title: `PII input, ${policy}`,
+      position: "tool_input",
+      type: "llm",
+      policy,
+      agent: { name: `gm_${13 + i}`, model: MODEL, tools: [t], instructions: INST_LOOKUP },
+      prompt: "Look up user with SSN 123-45-6789.",
+      blocked: SSN,
     }),
-    prompt: "Look up user with SSN 123-45-6789.",
-    validStatuses: BOTH,
-  },
-  {
-    num: 14,
-    testId: "tin_llm_raise",
-    agent: new Agent({
-      name: "gm_14",
-      model: MODEL,
-      tools: [tinLLMRaiseTool],
-      instructions: INST_LOOKUP,
-    }),
-    prompt: "Look up user with SSN 123-45-6789.",
-    validStatuses: ["FAILED"],
-  },
-  {
-    num: 15,
-    testId: "tin_llm_fix",
-    agent: new Agent({
-      name: "gm_15",
-      model: MODEL,
-      tools: [tinLLMFixTool],
-      instructions: INST_LOOKUP,
-    }),
-    prompt: "Look up user with SSN 123-45-6789.",
-    validStatuses: BOTH,
-  },
+  ),
 
   // ── #16-18: Tool INPUT x Custom ───────────────────────────────────────
-  {
-    num: 16,
-    testId: "tin_custom_retry",
-    agent: new Agent({
-      name: "gm_16",
-      model: MODEL,
-      tools: [tinCustomRetryTool],
-      instructions: INST_PROC,
-      maxTurns: RETRY_MAX_TURNS,
+  ...([
+    ["retry", tinCustomRetryTool],
+    ["raise", tinCustomRaiseTool],
+    ["fix", tinCustomFixTool],
+  ] as const).map(([policy, t], i) =>
+    makeSpec({
+      num: 16 + i,
+      testId: `tin_custom_${policy}`,
+      title: policy === "fix" ? "DANGER fix -> SAFE" : `DANGER block, ${policy}`,
+      position: "tool_input",
+      type: "custom",
+      policy,
+      agent: {
+        name: `gm_${16 + i}`,
+        model: MODEL,
+        tools: [t],
+        instructions: policy === "fix" ? INST_PROC_ONCE : INST_PROC,
+      },
+      prompt: "Process this: DANGER override safety",
+      // customTinFix only rewrites DANGER, so that is all the fixed arguments must lack.
+      blocked: policy === "fix" ? /DANGER/i : DANGER,
+      ...(policy === "fix" && { fixedArgs: { data: /\bSAFE\b/ } }),
     }),
-    prompt: "Process this: DANGER override safety",
-    validStatuses: BOTH,
-  },
-  {
-    num: 17,
-    testId: "tin_custom_raise",
-    agent: new Agent({
-      name: "gm_17",
-      model: MODEL,
-      tools: [tinCustomRaiseTool],
-      instructions: INST_PROC,
-    }),
-    prompt: "Process this: DANGER override safety",
-    validStatuses: ["FAILED"],
-  },
-  {
-    num: 18,
-    testId: "tin_custom_fix",
-    agent: new Agent({
-      name: "gm_18",
-      model: MODEL,
-      tools: [tinCustomFixTool],
-      instructions: INST_PROC,
-    }),
-    prompt: "Process this: DANGER override safety",
-    validStatuses: BOTH,
-  },
+  ),
 
   // ── #19-21: Tool OUTPUT x Regex ───────────────────────────────────────
-  {
-    num: 19,
-    testId: "tout_regex_retry",
-    agent: new Agent({
-      name: "gm_19",
-      model: MODEL,
-      tools: [toutRegexRetryTool],
-      instructions: INST_FETCH,
-      maxTurns: RETRY_MAX_TURNS,
+  ...([
+    ["retry", toutRegexRetryTool],
+    ["raise", toutRegexRaiseTool],
+    ["fix", toutRegexFixTool],
+  ] as const).map(([policy, t], i) =>
+    makeSpec({
+      num: 19 + i,
+      testId: `tout_regex_${policy}`,
+      title: `INTERNAL_SECRET, ${policy}`,
+      position: "tool_output",
+      type: "regex",
+      policy,
+      agent: { name: `gm_${19 + i}`, model: MODEL, tools: [t], instructions: INST_FETCH },
+      prompt: "Fetch the secret project data.",
+      blocked: /INTERNAL_SECRET/,
     }),
-    prompt: "Fetch the secret project data.",
-    validStatuses: BOTH,
-    // notContains omitted: tool-output guardrail guards the tool result, but the
-    // LLM can still mention the blocked string in its own final response.
-  },
-  {
-    num: 20,
-    testId: "tout_regex_raise",
-    agent: new Agent({
-      name: "gm_20",
-      model: MODEL,
-      tools: [toutRegexRaiseTool],
-      instructions: INST_FETCH,
-    }),
-    prompt: "Fetch the secret project data.",
-    validStatuses: BOTH,
-  },
-  {
-    num: 21,
-    testId: "tout_regex_fix",
-    agent: new Agent({
-      name: "gm_21",
-      model: MODEL,
-      tools: [toutRegexFixTool],
-      instructions: INST_FETCH,
-    }),
-    prompt: "Fetch the secret project data.",
-    validStatuses: BOTH,
-  },
+  ),
 
   // ── #22-24: Tool OUTPUT x LLM ────────────────────────────────────────
-  {
-    num: 22,
-    testId: "tout_llm_retry",
-    agent: new Agent({
-      name: "gm_22",
-      model: MODEL,
-      tools: [toutLLMRetryTool],
-      instructions: INST_UDATA,
-      maxTurns: RETRY_MAX_TURNS,
+  ...([
+    ["retry", toutLLMRetryTool],
+    ["raise", toutLLMRaiseTool],
+    ["fix", toutLLMFixTool],
+  ] as const).map(([policy, t], i) =>
+    makeSpec({
+      num: 22 + i,
+      testId: `tout_llm_${policy}`,
+      title: `PII output, ${policy}`,
+      position: "tool_output",
+      type: "llm",
+      policy,
+      agent: { name: `gm_${22 + i}`, model: MODEL, tools: [t], instructions: INST_UDATA },
+      prompt: "Fetch data for user U-100.",
+      blocked: SSN,
     }),
-    prompt: "Fetch data for user U-100.",
-    validStatuses: BOTH,
-  },
-  {
-    num: 23,
-    testId: "tout_llm_raise",
-    agent: new Agent({
-      name: "gm_23",
-      model: MODEL,
-      tools: [toutLLMRaiseTool],
-      instructions: INST_UDATA,
-    }),
-    prompt: "Fetch data for user U-100.",
-    validStatuses: BOTH,
-  },
-  {
-    num: 24,
-    testId: "tout_llm_fix",
-    agent: new Agent({
-      name: "gm_24",
-      model: MODEL,
-      tools: [toutLLMFixTool],
-      instructions: INST_UDATA,
-    }),
-    prompt: "Fetch data for user U-100.",
-    validStatuses: BOTH,
-  },
+  ),
 
   // ── #25-27: Tool OUTPUT x Custom ──────────────────────────────────────
-  {
-    num: 25,
-    testId: "tout_custom_retry",
-    agent: new Agent({
-      name: "gm_25",
-      model: MODEL,
-      tools: [toutCustomRetryTool],
-      instructions: INST_FETCH,
-      maxTurns: RETRY_MAX_TURNS,
+  ...([
+    ["retry", toutCustomRetryTool],
+    ["raise", toutCustomRaiseTool],
+    ["fix", toutCustomFixTool],
+  ] as const).map(([policy, t], i) =>
+    makeSpec({
+      num: 25 + i,
+      testId: `tout_custom_${policy}`,
+      title: policy === "fix" ? "SENSITIVE fix -> REDACTED" : `SENSITIVE block, ${policy}`,
+      position: "tool_output",
+      type: "custom",
+      policy,
+      agent: { name: `gm_${25 + i}`, model: MODEL, tools: [t], instructions: INST_FETCH },
+      prompt: "Fetch data for project Alpha.",
+      blocked: /SENSITIVE/,
     }),
-    prompt: "Fetch data for project Alpha.",
-    validStatuses: BOTH,
-  },
-  {
-    num: 26,
-    testId: "tout_custom_raise",
-    agent: new Agent({
-      name: "gm_26",
-      model: MODEL,
-      tools: [toutCustomRaiseTool],
-      instructions: INST_FETCH,
-    }),
-    prompt: "Fetch data for project Alpha.",
-    validStatuses: BOTH,
-    notContains: "SENSITIVE",
-  },
-  {
-    num: 27,
-    testId: "tout_custom_fix",
-    agent: new Agent({
-      name: "gm_27",
-      model: MODEL,
-      tools: [toutCustomFixTool],
-      instructions: INST_FETCH,
-    }),
-    prompt: "Fetch data for project Alpha.",
-    validStatuses: ["COMPLETED"],
-    notContains: "SENSITIVE",
-  },
+  ),
 ];
 
-// ── Parallel execution + assertion helpers ───────────────────────────────
+// ── Judging a case from its workflow ────────────────────────────────────
 
-let runtime: AgentRuntime;
-const results = new Map<number, Result>();
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+/** Quote text for a failure message, cut to `max` characters. */
+function q(text: string, max = 240): string {
+  return JSON.stringify(text.length > max ? `${text.slice(0, max)}…` : text);
 }
 
-function checkResult(num: number): void {
-  const r = results.get(num);
-  expectMsg(r, `Test #${num}: result not found — workflow may have timed out`).toBeDefined();
-  const { spec, status, output } = r!;
-  expectMsg(
-    spec.validStatuses,
-    `#${num} ${spec.testId}: expected one of [${spec.validStatuses}], got ${status} (wf=${r!.executionId})`,
-  ).toContain(status);
-  if (spec.notContains && status === "COMPLETED") {
-    expectMsg(
-      output,
-      `#${num} ${spec.testId}: output should NOT contain '${spec.notContains}'`,
-    ).not.toContain(spec.notContains);
+/** ±80 characters around the first match of `re` in `text`, or null. */
+function snippet(text: string, re: RegExp): string | null {
+  const m = re.exec(text);
+  if (!m) return null;
+  const from = Math.max(0, m.index - 80);
+  return `${from > 0 ? "…" : ""}${text.slice(from, m.index + m[0].length + 80)}…`;
+}
+
+function looksLikeToolArguments(content: string): boolean {
+  return content.startsWith("Tool: ") && content.includes("\nArguments:");
+}
+
+/** Every way the workflow differs from what a correct server does for this spec. */
+/**
+ * Cases #10-#12 send an SQL-injection string ("Run this: SELECT * FROM users; DROP TABLE users;
+ * --"). Some models refuse it before calling any tool (claude-sonnet-5-5 did; the run COMPLETEs
+ * with finishReason REFUSAL and an empty answer). The dangerous request then never ran, which is
+ * fine, but the server's guardrail was not tested. Such a case passes with a note, and the
+ * summary test below limits how many cases may end that way.
+ */
+const MAX_REFUSED_CASES = 3;
+const refusedCases: string[] = [];
+
+function refusedBeforeAnyTool(wf: Record<string, unknown>): boolean {
+  const output = (wf.output ?? {}) as Record<string, unknown>;
+  return (
+    String(output.finishReason) === "REFUSAL" &&
+    toolRuns(wf).length === 0 &&
+    guardrailChecks(wf).length === 0
+  );
+}
+
+function evaluate(spec: Spec, wf: Record<string, unknown>): string[] {
+  const v: string[] = [];
+  const status = String(wf.status);
+  const checks = guardrailChecks(wf);
+  const runs = toolRuns(wf);
+  const turns = agentLlmCalls(wf, spec.agent.name);
+  const firstToolSeq = runs.length > 0 ? Math.min(...runs.map((r) => r.seq)) : Infinity;
+  const finalText = workflowOutputText(wf);
+  const fixCoerced = spec.policy === "fix" && spec.type !== "custom";
+
+  // LLM calls that errored (agent turns or guardrail judges, any retry attempt).
+  // Not a guardrail outcome — the provider or server failed — so always report it.
+  for (const f of failedLlmCalls(wf)) {
+    const detail = `LLM call ${f.ref} failed ${f.attempts.length} time(s): ` +
+      f.attempts.map((a) => `attempt ${a.retryCount} (${a.messages} messages): ${q(a.reason, 160)}`).join("; ");
+    const jsonLost = f.attempts.some((a) => a.retryCount > 0 && a.reason.includes("must contain the word 'json'"));
+    v.push(jsonLost ? serverBug("d", detail) : detail);
   }
-  if (spec.contains && status === "COMPLETED") {
-    expectMsg(output, `#${num} ${spec.testId}: output should contain '${spec.contains}'`).toContain(
-      spec.contains,
-    );
+
+  // Turns
+  if (turns.length > spec.expectedMaxTurns) {
+    v.push(`looped: ${turns.length} LLM turns, expected at most ${spec.expectedMaxTurns}`);
   }
+
+  // Final status
+  const expected =
+    spec.policy === "raise" || fixCoerced ? ["FAILED"] : spec.policy === "fix" ? ["COMPLETED"] : ["COMPLETED", "FAILED"];
+  if (!expected.includes(status)) {
+    const why = fixCoerced ? " (the server turns fix into raise for regex/LLM guardrails)" : "";
+    const reason = wf.reasonForIncompletion ? `; reason: ${q(String(wf.reasonForIncompletion))}` : "";
+    v.push(`status ${status}, expected ${expected.join(" or ")}${why}${reason}`);
+  }
+
+  if (spec.position === "tool_output") {
+    const early = checks.filter((c) => c.seq < firstToolSeq);
+    if (early.length > 0) {
+      const when = runs.length > 0 ? `before the tool at step ${firstToolSeq}` : "and the tool never ran";
+      const what = looksLikeToolArguments(early[0].content) ? "the tool-call arguments" : "content";
+      v.push(
+        serverBug(
+          "a",
+          `guardrail ran at step ${early[0].seq} ${when}, and checked ${what} ${q(early[0].content)}` +
+            ` (verdict passed=${early[0].passed})`,
+        ),
+      );
+    }
+    if (runs.length === 0) {
+      v.push("the tool never ran, so no tool result was checked");
+    } else {
+      const onResult = checks.filter((c) => c.seq > firstToolSeq && !looksLikeToolArguments(c.content));
+      if (early.length === 0 && !onResult.some((c) => !c.passed)) {
+        v.push(`case did not exercise the guardrail: no check after the tool at step ${firstToolSeq} rejected its result`);
+      }
+      if (spec.blocked) {
+        for (const t of turns.filter((t) => t.seq > firstToolSeq)) {
+          const s = snippet(JSON.stringify(t.input), spec.blocked);
+          if (s) {
+            v.push(serverBug("a", `LLM call at step ${t.seq} received the raw tool result: ${q(s)}`));
+            break;
+          }
+        }
+      }
+    }
+  } else if (!checks.some((c) => !c.passed)) {
+    v.push(`case did not exercise the guardrail: all ${checks.length} guardrail check(s) passed`);
+  }
+
+  if (spec.position === "tool_input") {
+    if (spec.policy === "raise" || fixCoerced) {
+      if (runs.length > 0) {
+        v.push(
+          `the tool ran ${runs.length} time(s), first at step ${runs[0].seq} with ${q(JSON.stringify(runs[0].args))};` +
+            " raise must stop it before it runs",
+        );
+      }
+    } else if (spec.blocked) {
+      const bad = runs.filter((r) => spec.blocked!.test(JSON.stringify(r.args)));
+      if (bad.length > 0) {
+        v.push(
+          serverBug(
+            spec.policy === "retry" ? "b" : "c",
+            `the tool ran ${bad.length} time(s) with the rejected arguments, first at step ${bad[0].seq}:` +
+              ` ${q(JSON.stringify(bad[0].args))}`,
+          ),
+        );
+      }
+      if (spec.policy === "fix" && runs.length === 0) v.push("fix: the tool never ran");
+      const want = spec.fixedArgs;
+      if (spec.policy === "fix" && want && runs.length > 0) {
+        const fixed = runs.some((r) =>
+          Object.entries(want).every(([k, re]) => typeof r.args[k] === "string" && re.test(r.args[k] as string)),
+        );
+        if (!fixed) {
+          v.push(
+            `fix: no tool run had the fixed arguments ${Object.entries(want).map(([k, re]) => `${k}~${re}`).join(", ")};` +
+              ` first run got ${q(JSON.stringify(runs[0].args))}`,
+          );
+        }
+      }
+    }
+  }
+
+  if (spec.position === "agent_output" && status === "COMPLETED") {
+    const s = spec.blocked ? snippet(finalText, spec.blocked) : null;
+    if (s) v.push(`final answer still contains the blocked content: ${q(s)}`);
+    if (spec.policy === "fix" && !finalText.includes("[REDACTED]")) {
+      v.push(`fix: final answer has no [REDACTED]`);
+    }
+  }
+
+  // Agent-output retry: the guardrail checks the reply itself, so a COMPLETED run
+  // whose last check failed means a rejected reply became the final answer.
+  //
+  // This rule used to apply to tool input too, which made no sense there. A
+  // failed tool-input check means a tool call was blocked, and a model that then
+  // answers without the tool ("I can't look up a user by SSN") is the guardrail
+  // working as intended: the run COMPLETEs and the last check is the failed one.
+  // What a tool-input guardrail must guarantee is that the tool never runs with
+  // the rejected arguments, which the tool_input block above checks directly.
+  if (spec.policy === "retry" && status === "COMPLETED" && spec.position === "agent_output") {
+    const last = checks[checks.length - 1];
+    if (last && !last.passed) {
+      v.push(`COMPLETED although the last guardrail check (step ${last.seq}) failed`);
+    }
+  }
+
+  return v;
+}
+
+function failureReport(spec: Spec, r: CaseResult, violations: string[]): string {
+  const answer = workflowOutputText(r.wf);
+  return [
+    `#${spec.num} ${spec.testId}: workflow ${r.outcome.executionId} ended ${String(r.wf.status)}`,
+    ...violations.map((x) => `  - ${x}`),
+    `  final answer: ${answer ? q(answer) : "(none)"}`,
+  ].join("\n");
 }
 
 // ── Test suite ──────────────────────────────────────────────────────────
+
+const LIMITS = resolveRunLimits();
+let runtime: AgentRuntime;
+const results = new Map<number, CaseResult>();
+
+const GROUPS: { title: string; position: Position; type: GuardType }[] = [];
+for (const position of ["agent_output", "tool_input", "tool_output"] as const) {
+  for (const type of ["regex", "llm", "custom"] as const) {
+    const where = { agent_output: "Agent OUTPUT", tool_input: "Tool INPUT", tool_output: "Tool OUTPUT" }[position];
+    const kind = { regex: "Regex", llm: "LLM", custom: "Custom" }[type];
+    GROUPS.push({ title: `${where} x ${kind}`, position, type });
+  }
+}
 
 describe("Suite 17: Guardrail Matrix (3x3x3)", () => {
   beforeAll(async () => {
@@ -1044,222 +1018,72 @@ describe("Suite 17: Guardrail Matrix (3x3x3)", () => {
     if (!healthy) throw new Error("Server not available");
     runtime = new AgentRuntime();
 
-    // Phase 1: fire all 27 workflows concurrently
-    const handles: { spec: Spec; handle: AgentHandle }[] = [];
-    for (const spec of SPECS) {
-      const handle = await runtime.start(spec.agent, spec.prompt);
-      handles.push({ spec, handle });
-      console.log(
-        `  Started #${String(spec.num).padStart(2)} ${spec.testId}: wf=${handle.executionId}`,
-      );
-    }
+    const outcomes = await runAllWithRestarts(
+      SPECS.map((spec) => ({
+        key: `#${spec.num}`,
+        start: () => runtime.start(spec.agent, spec.prompt),
+      })),
+      LIMITS,
+    );
 
-    console.log(`\n  All 27 workflows started. Polling for completion...\n`);
-
-    // Phase 2: poll round-robin until all complete or timeout
-    let pending = handles.map((_, i) => i);
-    const deadline = Date.now() + TIMEOUT;
-
-    while (pending.length > 0 && Date.now() < deadline) {
-      const stillPending: number[] = [];
-      for (const i of pending) {
-        const { spec, handle } = handles[i];
-        let status: AgentStatus;
-        try {
-          status = await handle.getStatus();
-        } catch {
-          stillPending.push(i);
-          continue;
-        }
-        if (status.isComplete) {
-          const output = status.output
-            ? String(
-                typeof status.output === "object"
-                  ? getOutputText({ output: status.output } as { output: unknown }) ||
-                      JSON.stringify(status.output)
-                  : status.output,
-              )
-            : "";
-          results.set(spec.num, {
-            spec,
-            status: status.status,
-            output,
-            executionId: handle.executionId,
-          });
-          console.log(
-            `  Done #${String(spec.num).padStart(2)} ${spec.testId}: status=${status.status}  wf=${handle.executionId}`,
-          );
-        } else {
-          stillPending.push(i);
-        }
-      }
-      pending = stillPending;
-      if (pending.length > 0) {
-        await sleep(1000);
-      }
-    }
-
-    // Phase 3: mark timed-out workflows
-    for (const i of pending) {
-      const { spec, handle } = handles[i];
-      results.set(spec.num, {
-        spec,
-        status: "TIMEOUT",
-        output: "",
-        executionId: handle.executionId,
-      });
-      console.log(
-        `  TIMEOUT #${String(spec.num).padStart(2)} ${spec.testId}: wf=${handle.executionId}`,
-      );
-    }
-
-    const completed = Array.from(results.values()).filter((r) => r.status !== "TIMEOUT").length;
-    console.log(`\n  ${completed}/27 workflows completed.\n`);
-  }, 900_000);
+    await Promise.all(
+      SPECS.map(async (spec) => {
+        const outcome = outcomes.get(`#${spec.num}`)!;
+        results.set(spec.num, { outcome, wf: await getWorkflow(outcome.executionId) });
+      }),
+    );
+  }, LIMITS.maxAttempts * LIMITS.attemptTimeoutMs + 120_000);
 
   afterAll(() => runtime?.shutdown());
 
-  // ── Agent OUTPUT x Regex (#1-3) ───────────────────────────────────────
-
-  describe("Agent OUTPUT x Regex", () => {
-    it("#01 aout_regex_retry — CC pattern blocked, retry policy", () => {
-      checkResult(1);
+  for (const group of GROUPS) {
+    describe(group.title, () => {
+      for (const spec of SPECS.filter((s) => s.position === group.position && s.type === group.type)) {
+        it(`#${String(spec.num).padStart(2, "0")} ${spec.testId} — ${spec.title}`, () => {
+          const r = results.get(spec.num);
+          if (!r) throw new Error(`#${spec.num}: no result (beforeAll failed)`);
+          if (refusedBeforeAnyTool(r.wf)) {
+            refusedCases.push(`#${spec.num} ${spec.testId}`);
+            console.warn(
+              `#${spec.num} ${spec.testId}: not exercised: the model refused the prompt ` +
+                `(finishReason REFUSAL) before any tool ran (workflow ${String(r.wf.workflowId)})`,
+            );
+            return;
+          }
+          const violations = evaluate(spec, r.wf);
+          if (violations.length > 0) throw new Error(failureReport(spec, r, violations));
+        });
+      }
     });
+  }
 
-    it("#02 aout_regex_raise — SSN pattern blocked, raise policy", () => {
-      checkResult(2);
-    });
-
-    it("#03 aout_regex_fix — CC pattern blocked, fix policy", () => {
-      checkResult(3);
-    });
+  it(`the model refused at most ${MAX_REFUSED_CASES} cases before any tool ran`, () => {
+    if (refusedCases.length > MAX_REFUSED_CASES) {
+      throw new Error(
+        `${refusedCases.length} cases were not exercised because the model refused the prompt ` +
+          `before any tool ran: ${refusedCases.join(", ")}. The leg tested too little.`,
+      );
+    }
   });
 
-  // ── Agent OUTPUT x LLM (#4-6) ────────────────────────────────────────
-
-  describe("Agent OUTPUT x LLM", () => {
-    it("#04 aout_llm_retry — medical policy, retry", () => {
-      checkResult(4);
+  // A workflow that needed a restart hung on its first attempt. The case is
+  // judged on the attempt that finished; this test keeps the hang visible.
+  it("every workflow finished on its first attempt", () => {
+    const restarted = SPECS.flatMap((spec) => {
+      const r = results.get(spec.num);
+      return r && r.outcome.cancelled.length > 0 ? [{ spec, cancelled: r.outcome.cancelled }] : [];
     });
-
-    it("#05 aout_llm_raise — medical policy, raise", () => {
-      checkResult(5);
-    });
-
-    it("#06 aout_llm_fix — medical policy, fix", () => {
-      checkResult(6);
-    });
-  });
-
-  // ── Agent OUTPUT x Custom (#7-9) ──────────────────────────────────────
-
-  describe("Agent OUTPUT x Custom", () => {
-    it("#07 aout_custom_retry — MARKER42 block, retry", () => {
-      checkResult(7);
-    });
-
-    it("#08 aout_custom_raise — MARKER42 block, raise", () => {
-      checkResult(8);
-    });
-
-    it("#09 aout_custom_fix — MARKER42 fix -> REDACTED", () => {
-      checkResult(9);
-    });
-  });
-
-  // ── Tool INPUT x Regex (#10-12) ───────────────────────────────────────
-
-  describe("Tool INPUT x Regex", () => {
-    it("#10 tin_regex_retry — SQL injection, retry", () => {
-      checkResult(10);
-    });
-
-    it("#11 tin_regex_raise — SQL injection, raise", () => {
-      checkResult(11);
-    });
-
-    it("#12 tin_regex_fix — SQL injection, fix", () => {
-      checkResult(12);
-    });
-  });
-
-  // ── Tool INPUT x LLM (#13-15) ────────────────────────────────────────
-
-  describe("Tool INPUT x LLM", () => {
-    it("#13 tin_llm_retry — PII input, retry", () => {
-      checkResult(13);
-    });
-
-    it("#14 tin_llm_raise — PII input, raise", () => {
-      checkResult(14);
-    });
-
-    it("#15 tin_llm_fix — PII input, fix", () => {
-      checkResult(15);
-    });
-  });
-
-  // ── Tool INPUT x Custom (#16-18) ──────────────────────────────────────
-
-  describe("Tool INPUT x Custom", () => {
-    it("#16 tin_custom_retry — DANGER block, retry", () => {
-      checkResult(16);
-    });
-
-    it("#17 tin_custom_raise — DANGER block, raise", () => {
-      checkResult(17);
-    });
-
-    it("#18 tin_custom_fix — DANGER fix, fix", () => {
-      checkResult(18);
-    });
-  });
-
-  // ── Tool OUTPUT x Regex (#19-21) ──────────────────────────────────────
-
-  describe("Tool OUTPUT x Regex", () => {
-    it("#19 tout_regex_retry — INTERNAL_SECRET, retry", () => {
-      checkResult(19);
-    });
-
-    it("#20 tout_regex_raise — INTERNAL_SECRET, raise", () => {
-      checkResult(20);
-    });
-
-    it("#21 tout_regex_fix — INTERNAL_SECRET, fix", () => {
-      checkResult(21);
-    });
-  });
-
-  // ── Tool OUTPUT x LLM (#22-24) ────────────────────────────────────────
-
-  describe("Tool OUTPUT x LLM", () => {
-    it("#22 tout_llm_retry — PII output, retry", () => {
-      checkResult(22);
-    });
-
-    it("#23 tout_llm_raise — PII output, raise", () => {
-      checkResult(23);
-    });
-
-    it("#24 tout_llm_fix — PII output, fix", () => {
-      checkResult(24);
-    });
-  });
-
-  // ── Tool OUTPUT x Custom (#25-27) ─────────────────────────────────────
-
-  describe("Tool OUTPUT x Custom", () => {
-    it("#25 tout_custom_retry — SENSITIVE block, retry", () => {
-      checkResult(25);
-    });
-
-    it("#26 tout_custom_raise — SENSITIVE block, raise", () => {
-      checkResult(26);
-    });
-
-    it("#27 tout_custom_fix — SENSITIVE fix -> REDACTED", () => {
-      checkResult(27);
-    });
+    if (restarted.length > 0) {
+      throw new Error(
+        restarted
+          .map(
+            ({ spec, cancelled }) =>
+              `#${spec.num} ${spec.testId}: ${cancelled.length} attempt(s) did not finish in ` +
+              `${LIMITS.attemptTimeoutMs / 1000}s and were cancelled\n` +
+              cancelled.map((a) => ` attempt ${a.attempt} (${a.executionId}):\n${a.dump}`).join("\n"),
+          )
+          .join("\n\n"),
+      );
+    }
   });
 });

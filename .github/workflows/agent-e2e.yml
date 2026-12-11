@@ -30,11 +30,35 @@ concurrency:
 # exist from 3.32.0-rc.8 onward, so never pin below that.
 env:
   CONDUCTOR_OSS_VERSION: ${{ vars.E2E_TEST_OSS_CONDUCTOR_VERSION || '3.33.0' }} # shared org var — see note above
+  # DEMO ONLY (remove before merge): the first attempt at the agent guardrail
+  # fixes (conductor-oss/conductor#1977). The pr-1977 matrix leg builds the
+  # server JAR from it, so one run shows the same suites against the release,
+  # against #1977, and against all CCOR-13801 PRs merged together.
+  CONDUCTOR_FIX_REF: fix/agent-guardrail-handling
 
 jobs:
   agent-e2e:
+    name: agent-e2e (${{ matrix.server }}${{ matrix.llm == 'anthropic' && ', anthropic' || '' }})
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # The pr-1977 and ccor-13801 legs also build the server from source.
+    timeout-minutes: 60
+    strategy:
+      # Each leg must finish: the point is to compare their results.
+      fail-fast: false
+      matrix:
+        # release: the JAR from Maven Central at CONDUCTOR_OSS_VERSION.
+        # pr-1977: a JAR built from CONDUCTOR_FIX_REF (demo only).
+        # ccor-13801: a JAR built from main plus every functional CCOR-13801
+        #   PR, merged in the job (demo only, .github/scripts/build-ccor-13801-server.sh).
+        # llm: the provider of the agents' model. The anthropic leg runs every
+        #   suite except 11: its LangGraph agent builds a ChatOpenAI client from
+        #   the agent model. Suites 1 and 7 call OpenAI image/TTS models by name;
+        #   the server has both keys, so they still run.
+        include:
+          - { server: release, llm: openai, suites: "" }
+          - { server: pr-1977, llm: openai, suites: "" }
+          - { server: ccor-13801, llm: openai, suites: "" }
+          - { server: ccor-13801, llm: anthropic, suites: "test_suite(?!11_)" }
     env:
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -43,7 +67,10 @@ jobs:
       # known-good fallbacks. The Orkes-Developers OpenAI project only allows
       # the gpt-5.6 / gpt-6 families; gpt-6-luna is OpenAI's replacement for
       # gpt-4o-mini, which shuts down on 2027-01-14.
-      CONDUCTOR_AGENT_LLM_MODEL: ${{ vars.E2E_TEST_OPENAI_MODEL || 'openai/gpt-6-luna' }}
+      # The anthropic leg pins claude-haiku-5-5 for now. TODO: update the org var
+      # E2E_TEST_ANTHROPIC_MODEL (claude-sonnet-4-6), which is likely out of date, and use it here.
+      CONDUCTOR_AGENT_LLM_MODEL: ${{ matrix.llm == 'anthropic' && 'anthropic/claude-haiku-5-5' || (vars.E2E_TEST_OPENAI_MODEL || 'openai/gpt-6-luna') }}
+      E2E_SUITES: ${{ matrix.suites }}
       CONDUCTOR_AGENT_ANTHROPIC_MODEL: ${{ vars.E2E_TEST_ANTHROPIC_MODEL || 'anthropic/claude-sonnet-4-6' }}
       CONDUCTOR_AGENT_JUDGE_MODEL: ${{ vars.E2E_TEST_ANTHROPIC_JUDGE_MODEL || 'claude-sonnet-4-6' }}
       SKIP_IMAGE_GEN: 'true'  # no image models in the Orkes-Developers OpenAI project; dall-e-3 is retired, so re-enabling also needs gpt-image-1
@@ -80,15 +107,20 @@ jobs:
             fi
           }
           # Responses API, as the server uses; 16 is its minimum max_output_tokens.
-          openai_model=${CONDUCTOR_AGENT_LLM_MODEL#openai/}
-          probe "OpenAI $openai_model" https://api.openai.com/v1/responses \
-            -H "authorization: Bearer $OPENAI_API_KEY" \
-            -d "{\"model\":\"$openai_model\",\"input\":\"ping\",\"max_output_tokens\":16,\"reasoning\":{\"effort\":\"none\"}}"
+          # The anthropic leg runs its agents on an Anthropic model, probed below.
+          case "$CONDUCTOR_AGENT_LLM_MODEL" in openai/*)
+            openai_model=${CONDUCTOR_AGENT_LLM_MODEL#openai/}
+            probe "OpenAI $openai_model" https://api.openai.com/v1/responses \
+              -H "authorization: Bearer $OPENAI_API_KEY" \
+              -d "{\"model\":\"$openai_model\",\"input\":\"ping\",\"max_output_tokens\":16,\"reasoning\":{\"effort\":\"none\"}}"
+          esac
           # Every Anthropic model the e2e suites call, derived from the same env
           # vars the suites read so the probe can never drift from them.
           anthropic_model=${CONDUCTOR_AGENT_ANTHROPIC_MODEL#anthropic/}
           judge_model=${CONDUCTOR_AGENT_JUDGE_MODEL#anthropic/}
-          for model in $(printf '%s\n' "$anthropic_model" "$judge_model" | sort -u); do
+          agent_model=""
+          case "$CONDUCTOR_AGENT_LLM_MODEL" in anthropic/*) agent_model=${CONDUCTOR_AGENT_LLM_MODEL#anthropic/} ;; esac
+          for model in $(printf '%s\n' "$anthropic_model" "$judge_model" "$agent_model" | grep . | sort -u); do
             probe "Anthropic $model" https://api.anthropic.com/v1/messages \
               -H "x-api-key: $ANTHROPIC_API_KEY" -H 'anthropic-version: 2023-06-01' \
               -d "{\"model\":\"$model\",\"max_tokens\":5,\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}]}"
@@ -120,6 +152,7 @@ jobs:
           java-version: '25'
 
       - name: Cache conductor-oss server JAR
+        if: matrix.server == 'release'
         id: conductor_oss_jar_cache
         uses: actions/cache@v4
         with:
@@ -127,10 +160,27 @@ jobs:
           key: conductor-server-${{ env.CONDUCTOR_OSS_VERSION }}
 
       - name: Download conductor-oss server JAR from Maven Central
-        if: steps.conductor_oss_jar_cache.outputs.cache-hit != 'true'
+        if: matrix.server == 'release' && steps.conductor_oss_jar_cache.outputs.cache-hit != 'true'
         run: |
           curl -sfL "https://repo1.maven.org/maven2/org/conductoross/conductor-server/${CONDUCTOR_OSS_VERSION}/conductor-server-${CONDUCTOR_OSS_VERSION}-boot.jar" \
             --output conductor-server-boot.jar
+
+      # Cloned outside the workspace, so the e2e glob (**/e2e/**) cannot pick
+      # up anything from the server repo. No cache: the branch moves.
+      - name: Build server JAR from ${{ env.CONDUCTOR_FIX_REF }}
+        if: matrix.server == 'pr-1977'
+        run: |
+          src="$RUNNER_TEMP/conductor"
+          git clone --depth 1 --branch "$CONDUCTOR_FIX_REF" https://github.com/conductor-oss/conductor.git "$src"
+          git -C "$src" log -1 --format='Building conductor %H (%s)'
+          (cd "$src" && ./gradlew :conductor-server:bootJar -x test -q)
+          cp "$src"/server/build/libs/conductor-server-*-boot.jar conductor-server-boot.jar
+
+      # Merges the PRs in a clone outside the workspace and resolves the two
+      # known conflicts; any other conflict fails this step. Nothing is pushed.
+      - name: Build server JAR from main + all CCOR-13801 PRs
+        if: matrix.server == 'ccor-13801'
+        run: .github/scripts/build-ccor-13801-server.sh "$RUNNER_TEMP/conductor-ccor" "$PWD/conductor-server-boot.jar"
 
       - name: Install SDK deps and build
         run: |
@@ -174,7 +224,8 @@ jobs:
           # system-worker pool. Two Jest workers avoid starving long-running
           # workflows, while retaining enough parallelism for this job's
           # 45-minute time budget. Matrix-suite concurrency is intentional.
-          npm run test:agent-e2e -- --maxWorkers=2
+          # E2E_SUITES (a file pattern) limits a leg to some suites; empty runs all.
+          npm run test:agent-e2e -- --maxWorkers=2 ${E2E_SUITES:+"$E2E_SUITES"}
 
       # The uploaded server.log is lost when the run is re-run, and a run
       # killed at timeout-minutes never reports its test failures — keep the
@@ -218,7 +269,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: agent-e2e-results
+          name: agent-e2e-results-${{ matrix.server }}${{ matrix.llm == 'anthropic' && '-anthropic' || '' }}
           path: |
             results/
             server.log
