@@ -907,6 +907,35 @@ describe("AgentRuntime", () => {
       return handler!(inputData);
     }
 
+    it("fails closed with raise when the guardrail returns no verdict", async () => {
+      const result = await registerAndInvoke(
+        { ...baseGDef, func: (() => ({ message: "looks fine" })) as unknown as GuardrailDef["func"] },
+        { content: "content" },
+      );
+
+      expect(result).toMatchObject({ passed: false, on_fail: "raise", should_continue: false });
+      expect(String(result.message)).toContain("returned no verdict");
+    });
+
+    it("fails closed when the guardrail returns a fix without a verdict", async () => {
+      const result = await registerAndInvoke(
+        { ...baseGDef, func: (() => ({ fixedOutput: "fixed" })) as unknown as GuardrailDef["func"] },
+        { content: "content" },
+      );
+
+      expect(result).toMatchObject({ passed: false, on_fail: "raise" });
+      expect(result.fixed_output).toBeUndefined();
+    });
+
+    it("fails closed when the guardrail returns nothing", async () => {
+      const result = await registerAndInvoke(
+        { ...baseGDef, func: (() => undefined) as unknown as GuardrailDef["func"] },
+        { content: "content" },
+      );
+
+      expect(result).toMatchObject({ passed: false, on_fail: "raise" });
+    });
+
     it("reports on_fail as 'pass' when the guardrail passes, even though onFail is 'retry'", async () => {
       const result = await registerAndInvoke(
         { ...baseGDef, func: () => ({ passed: true }) },

@@ -1092,7 +1092,18 @@ export class AgentRuntime {
       const content = typeof raw === "object" ? JSON.stringify(raw) : String(raw);
       try {
         const result = await fn(content);
-        const passed = result.passed ?? true;
+        if (typeof result?.passed !== "boolean") {
+          // No verdict: fail closed, as the server does (conductor-oss/conductor#2006).
+          // Counting it as a pass would let content through that nothing approved.
+          return {
+            passed: false,
+            message: `${gDef.name} returned no verdict: its result has no boolean passed field`,
+            on_fail: "raise",
+            guardrail_name: gDef.name,
+            should_continue: false,
+          };
+        }
+        const passed = result.passed;
         return {
           passed,
           message: result.message ?? "",
