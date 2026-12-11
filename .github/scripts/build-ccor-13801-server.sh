@@ -9,14 +9,18 @@
 # Env:   CCOR_13801_PRS  PR numbers to merge, in order (default below).
 #
 # PRs are fetched as pull/<n>/head, so a PR that has merged into main merges
-# again as a no-op. #2003 is the top of the stack #1989 -> #1990 -> #1991 ->
-# #1992 -> #2003, so it brings the whole stack. #2023 is stacked on #2007.
-# #2024 is E1 (a retried JSON-output LLM call still asks for JSON).
+# again as a no-op. #2025 is the top of the stack #1989 -> #1990 -> #1991 ->
+# #1992 -> #2003 -> #2025, so it brings the whole stack. #2023 is stacked on
+# #2007. #2024 is E1 (a retried JSON-output LLM call still asks for JSON).
+# #2025 is J (an LLM guardrail that blocks a tool result gives the model its
+# policy, not the judge's reason).
 #
 # Known conflicts and their resolution:
-#   GuardrailCompiler.java, #1993 against the stack (#1990): the stack passes
-#     a per-tool refPrefix and the loop iteration; #1993 replaces the loop
-#     iteration with its own retry count. Keep the refPrefix, drop iterationRef.
+#   GuardrailCompiler.java, #1993 against the stack (#1990, #2025): the stack
+#     passes a per-tool refPrefix, the loop iteration and (#2025) whether the
+#     guardrail is on a tool; #1993 replaces the loop iteration parameter with
+#     its own retry count. In each conflict block, keep the stack's side and
+#     drop the iterationRef parameter and argument.
 #   A file under src/test/ (#2007 against #2003: both add a live test): keep
 #     the side already merged. bootJar does not compile tests, so this cannot
 #     change the server.
@@ -25,7 +29,7 @@ set -euo pipefail
 
 WORK=${1:?work dir}
 OUT=${2:?output jar}
-PRS=${CCOR_13801_PRS:-"1989 2003 1993 2006 2024 2007 2023 1987"}
+PRS=${CCOR_13801_PRS:-"1989 2003 2025 1993 2006 2024 2007 2023 1987"}
 
 rm -rf "$WORK"
 git clone -q --filter=blob:none --no-tags https://github.com/conductor-oss/conductor.git "$WORK"
@@ -47,13 +51,20 @@ text = open(path).read()
 block = re.compile(r"<<<<<<< [^\n]*\n(?P<ours>.*?)=======\n(?P<theirs>.*?)>>>>>>> [^\n]*\n", re.S)
 def fix(m):
     ours = m.group("ours")
-    if "compileGuardrailTasksInternal(guardrails, refPrefix" not in ours or "iterationRef" not in ours:
+    if "iterationRef" not in ours:
         sys.exit("unexpected GuardrailCompiler conflict:\n" + m.group(0))
-    lines = [l for l in ours.splitlines(keepends=True) if "String iterationRef =" not in l]
-    return "".join(lines).replace("contentRef, iterationRef, null", "contentRef, null")
+    lines = [l for l in ours.splitlines(keepends=True)
+             if not re.match(r"\s*String iterationRef =", l)
+             and l.strip() not in ("iterationRef,", "String iterationRef,")]
+    out = "".join(lines).replace("iterationRef, ", "")
+    if "iterationRef" in out:
+        sys.exit("cannot drop iterationRef from GuardrailCompiler conflict:\n" + m.group(0))
+    return out
 new, n = block.subn(fix, text)
 if n == 0:
     sys.exit("no conflict block found in " + path)
+if "<<<<<<< " in new:
+    sys.exit("conflict markers left in " + path)
 open(path, "w").write(new)
 print(f"  resolved {n} block(s) in GuardrailCompiler.java")
 PY
