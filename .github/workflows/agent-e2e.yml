@@ -30,24 +30,27 @@ concurrency:
 # exist from 3.32.0-rc.8 onward, so never pin below that.
 env:
   CONDUCTOR_OSS_VERSION: ${{ vars.E2E_TEST_OSS_CONDUCTOR_VERSION || '3.33.0' }} # shared org var — see note above
-  # DEMO ONLY (remove before merge): the server branch with the agent
-  # guardrail fixes. The fix-branch matrix leg builds the server JAR from it,
-  # so one run shows the same suites against the release and against the fix.
+  # DEMO ONLY (remove before merge): the first attempt at the agent guardrail
+  # fixes (conductor-oss/conductor#1977). The pr-1977 matrix leg builds the
+  # server JAR from it, so one run shows the same suites against the release,
+  # against #1977, and against all CCOR-13801 PRs merged together.
   CONDUCTOR_FIX_REF: fix/agent-guardrail-handling
 
 jobs:
   agent-e2e:
     name: agent-e2e (${{ matrix.server }})
     runs-on: ubuntu-latest
-    # The fix-branch leg also builds the server from source (several minutes).
+    # The pr-1977 and ccor-13801 legs also build the server from source.
     timeout-minutes: 60
     strategy:
       # Each leg must finish: the point is to compare their results.
       fail-fast: false
       matrix:
         # release: the JAR from Maven Central at CONDUCTOR_OSS_VERSION.
-        # fix-branch: a JAR built from CONDUCTOR_FIX_REF (demo only).
-        server: [release, fix-branch]
+        # pr-1977: a JAR built from CONDUCTOR_FIX_REF (demo only).
+        # ccor-13801: a JAR built from main plus every functional CCOR-13801
+        #   PR, merged in the job (demo only, .github/scripts/build-ccor-13801-server.sh).
+        server: [release, pr-1977, ccor-13801]
     env:
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -149,13 +152,19 @@ jobs:
       # Cloned outside the workspace, so the e2e glob (**/e2e/**) cannot pick
       # up anything from the server repo. No cache: the branch moves.
       - name: Build server JAR from ${{ env.CONDUCTOR_FIX_REF }}
-        if: matrix.server == 'fix-branch'
+        if: matrix.server == 'pr-1977'
         run: |
           src="$RUNNER_TEMP/conductor"
           git clone --depth 1 --branch "$CONDUCTOR_FIX_REF" https://github.com/conductor-oss/conductor.git "$src"
           git -C "$src" log -1 --format='Building conductor %H (%s)'
           (cd "$src" && ./gradlew :conductor-server:bootJar -x test -q)
           cp "$src"/server/build/libs/conductor-server-*-boot.jar conductor-server-boot.jar
+
+      # Merges the PRs in a clone outside the workspace and resolves the two
+      # known conflicts; any other conflict fails this step. Nothing is pushed.
+      - name: Build server JAR from main + all CCOR-13801 PRs
+        if: matrix.server == 'ccor-13801'
+        run: .github/scripts/build-ccor-13801-server.sh "$RUNNER_TEMP/conductor-ccor" "$PWD/conductor-server-boot.jar"
 
       - name: Install SDK deps and build
         run: |
