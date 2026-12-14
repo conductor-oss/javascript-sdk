@@ -35,10 +35,16 @@ env:
   # server JAR from it, so one run shows the same suites against the release,
   # against #1977, and against all CCOR-13801 PRs merged together.
   CONDUCTOR_FIX_REF: fix/agent-guardrail-handling
+  # DEMO ONLY (remove before merge): the branch of conductor-oss/conductor#2049,
+  # which merges main with all CCOR-13801 PRs. The ccor-13801 legs build the
+  # server JAR from it.
+  CONDUCTOR_CCOR_REF: fix/ccor-13801-combined
 
 jobs:
   agent-e2e:
-    name: agent-e2e (${{ matrix.server }}${{ matrix.llm == 'anthropic' && ', anthropic' || '' }})
+    # Only the ccor-13801 legs name their provider: the release and pr-1977
+    # names stay as they were.
+    name: agent-e2e (${{ matrix.server }}${{ matrix.server == 'ccor-13801' && format(', {0}', matrix.llm) || '' }})
     runs-on: ubuntu-latest
     # The pr-1977 and ccor-13801 legs also build the server from source.
     timeout-minutes: 60
@@ -48,8 +54,8 @@ jobs:
       matrix:
         # release: the JAR from Maven Central at CONDUCTOR_OSS_VERSION.
         # pr-1977: a JAR built from CONDUCTOR_FIX_REF (demo only).
-        # ccor-13801: a JAR built from main plus every functional CCOR-13801
-        #   PR, merged in the job (demo only, .github/scripts/build-ccor-13801-server.sh).
+        # ccor-13801: a JAR built from CONDUCTOR_CCOR_REF, the branch of
+        #   conductor-oss/conductor#2049 with main and all CCOR-13801 PRs (demo only).
         # llm: the provider of the agents' model. The anthropic leg runs every
         #   suite except 11: its LangGraph agent builds a ChatOpenAI client from
         #   the agent model. Suites 1 and 7 call OpenAI image/TTS models by name;
@@ -165,22 +171,19 @@ jobs:
           curl -sfL "https://repo1.maven.org/maven2/org/conductoross/conductor-server/${CONDUCTOR_OSS_VERSION}/conductor-server-${CONDUCTOR_OSS_VERSION}-boot.jar" \
             --output conductor-server-boot.jar
 
+      # pr-1977 builds CONDUCTOR_FIX_REF; ccor-13801 builds CONDUCTOR_CCOR_REF.
       # Cloned outside the workspace, so the e2e glob (**/e2e/**) cannot pick
-      # up anything from the server repo. No cache: the branch moves.
-      - name: Build server JAR from ${{ env.CONDUCTOR_FIX_REF }}
-        if: matrix.server == 'pr-1977'
+      # up anything from the server repo. No cache: the branches move.
+      - name: Build server JAR from ${{ matrix.server == 'pr-1977' && env.CONDUCTOR_FIX_REF || env.CONDUCTOR_CCOR_REF }}
+        if: matrix.server != 'release'
+        env:
+          SERVER_REF: ${{ matrix.server == 'pr-1977' && env.CONDUCTOR_FIX_REF || env.CONDUCTOR_CCOR_REF }}
         run: |
           src="$RUNNER_TEMP/conductor"
-          git clone --depth 1 --branch "$CONDUCTOR_FIX_REF" https://github.com/conductor-oss/conductor.git "$src"
+          git clone --depth 1 --branch "$SERVER_REF" https://github.com/conductor-oss/conductor.git "$src"
           git -C "$src" log -1 --format='Building conductor %H (%s)'
           (cd "$src" && ./gradlew :conductor-server:bootJar -x test -q)
           cp "$src"/server/build/libs/conductor-server-*-boot.jar conductor-server-boot.jar
-
-      # Merges the PRs in a clone outside the workspace and resolves the two
-      # known conflicts; any other conflict fails this step. Nothing is pushed.
-      - name: Build server JAR from main + all CCOR-13801 PRs
-        if: matrix.server == 'ccor-13801'
-        run: .github/scripts/build-ccor-13801-server.sh "$RUNNER_TEMP/conductor-ccor" "$PWD/conductor-server-boot.jar"
 
       - name: Install SDK deps and build
         run: |
@@ -269,7 +272,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: agent-e2e-results-${{ matrix.server }}${{ matrix.llm == 'anthropic' && '-anthropic' || '' }}
+          name: agent-e2e-results-${{ matrix.server }}${{ matrix.server == 'ccor-13801' && format('-{0}', matrix.llm) || '' }}
           path: |
             results/
             server.log
