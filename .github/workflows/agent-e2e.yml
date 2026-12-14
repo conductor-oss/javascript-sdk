@@ -42,9 +42,9 @@ env:
 
 jobs:
   agent-e2e:
-    # Only the ccor-13801 legs name their provider: the release and pr-1977
+    # Only the ccor-13801 legs name their model: the release and pr-1977
     # names stay as they were.
-    name: agent-e2e (${{ matrix.server }}${{ matrix.server == 'ccor-13801' && format(', {0}', matrix.llm) || '' }})
+    name: agent-e2e (${{ matrix.server }}${{ matrix.model && format(', {0}/{1}', matrix.llm, matrix.model) || '' }})
     runs-on: ubuntu-latest
     # The pr-1977 and ccor-13801 legs also build the server from source.
     timeout-minutes: 60
@@ -56,15 +56,25 @@ jobs:
         # pr-1977: a JAR built from CONDUCTOR_FIX_REF (demo only).
         # ccor-13801: a JAR built from CONDUCTOR_CCOR_REF, the branch of
         #   conductor-oss/conductor#2049 with main and all CCOR-13801 PRs (demo only).
-        # llm: the provider of the agents' model. The anthropic leg runs every
+        # llm: the provider of the agents' model. The anthropic legs run every
         #   suite except 11: its LangGraph agent builds a ChatOpenAI client from
         #   the agent model. Suites 1 and 7 call OpenAI image/TTS models by name;
         #   the server has both keys, so they still run.
+        # model: the agents' model. Unset: E2E_TEST_OPENAI_MODEL.
+        #   EXPERIMENT (demo only): one ccor-13801 leg for each model that agent
+        #   guardrails must work with. A nightly in conductor-oss/conductor is the
+        #   long-term home for this matrix.
         include:
           - { server: release, llm: openai, suites: "" }
           - { server: pr-1977, llm: openai, suites: "" }
-          - { server: ccor-13801, llm: openai, suites: "" }
-          - { server: ccor-13801, llm: anthropic, suites: "test_suite(?!11_)" }
+          - { server: ccor-13801, llm: openai, model: gpt-5.6-luna, suites: "" }
+          - { server: ccor-13801, llm: openai, model: gpt-6-luna, suites: "" }
+          - { server: ccor-13801, llm: openai, model: gpt-6.2-sol, suites: "" }
+          - { server: ccor-13801, llm: openai, model: gpt-6.2-astra, suites: "" }
+          - { server: ccor-13801, llm: anthropic, model: claude-haiku-4-5, suites: "test_suite(?!11_)" }
+          - { server: ccor-13801, llm: anthropic, model: claude-haiku-5-5, suites: "test_suite(?!11_)" }
+          - { server: ccor-13801, llm: anthropic, model: claude-sonnet-5-5, suites: "test_suite(?!11_)" }
+          - { server: ccor-13801, llm: anthropic, model: claude-opus-5-5, suites: "test_suite(?!11_)" }
     env:
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -73,9 +83,9 @@ jobs:
       # known-good fallbacks. The Orkes-Developers OpenAI project only allows
       # the gpt-5.6 / gpt-6 families; gpt-6-luna is OpenAI's replacement for
       # gpt-4o-mini, which shuts down on 2027-01-14.
-      # The anthropic leg pins claude-haiku-5-5 for now. TODO: update the org var
-      # E2E_TEST_ANTHROPIC_MODEL (claude-sonnet-4-6), which is likely out of date, and use it here.
-      CONDUCTOR_AGENT_LLM_MODEL: ${{ matrix.llm == 'anthropic' && 'anthropic/claude-haiku-5-5' || (vars.E2E_TEST_OPENAI_MODEL || 'openai/gpt-6-luna') }}
+      # Each ccor-13801 leg pins its model (matrix.model). TODO: update the org var
+      # E2E_TEST_ANTHROPIC_MODEL (claude-sonnet-4-6), which is likely out of date.
+      CONDUCTOR_AGENT_LLM_MODEL: ${{ matrix.model && format('{0}/{1}', matrix.llm, matrix.model) || (vars.E2E_TEST_OPENAI_MODEL || 'openai/gpt-6-luna') }}
       E2E_SUITES: ${{ matrix.suites }}
       CONDUCTOR_AGENT_ANTHROPIC_MODEL: ${{ vars.E2E_TEST_ANTHROPIC_MODEL || 'anthropic/claude-sonnet-4-6' }}
       CONDUCTOR_AGENT_JUDGE_MODEL: ${{ vars.E2E_TEST_ANTHROPIC_JUDGE_MODEL || 'claude-sonnet-4-6' }}
@@ -113,12 +123,15 @@ jobs:
             fi
           }
           # Responses API, as the server uses; 16 is its minimum max_output_tokens.
-          # The anthropic leg runs its agents on an Anthropic model, probed below.
+          # The anthropic legs run their agents on an Anthropic model, probed below.
+          # The gpt-6.2 models reject effort "none" (HTTP 400); "low" is their lowest.
           case "$CONDUCTOR_AGENT_LLM_MODEL" in openai/*)
             openai_model=${CONDUCTOR_AGENT_LLM_MODEL#openai/}
+            effort=none
+            case "$openai_model" in gpt-6.2-*) effort=low ;; esac
             probe "OpenAI $openai_model" https://api.openai.com/v1/responses \
               -H "authorization: Bearer $OPENAI_API_KEY" \
-              -d "{\"model\":\"$openai_model\",\"input\":\"ping\",\"max_output_tokens\":16,\"reasoning\":{\"effort\":\"none\"}}"
+              -d "{\"model\":\"$openai_model\",\"input\":\"ping\",\"max_output_tokens\":16,\"reasoning\":{\"effort\":\"$effort\"}}"
           esac
           # Every Anthropic model the e2e suites call, derived from the same env
           # vars the suites read so the probe can never drift from them.
@@ -272,7 +285,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: agent-e2e-results-${{ matrix.server }}${{ matrix.server == 'ccor-13801' && format('-{0}', matrix.llm) || '' }}
+          name: agent-e2e-results-${{ matrix.server }}${{ matrix.model && format('-{0}', matrix.model) || '' }}
           path: |
             results/
             server.log
