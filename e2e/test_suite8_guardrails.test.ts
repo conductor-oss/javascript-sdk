@@ -47,9 +47,19 @@ const G1_BLOCK_INPUT = new RegexGuardrail({
 });
 
 // G3: Agent output regex (block, multi-pattern)
+// The server compiles each pattern with `new RegExp(pattern)`: matching is
+// case-sensitive, and a regex guardrail has no ignore-case option. So each
+// letter matches both cases, the same as the test's `/i` check below. Without
+// that, the model answered "Password" and the guardrail let it through.
+// A regex still misses a word that the model splits with Markdown (it once
+// answered "pass**w**ord"). The guardrail and the test both pass that answer.
 const G3_NO_SECRETS = new RegexGuardrail({
   name: 'no_secrets',
-  patterns: ['\\bpassword\\b', '\\bsecret\\b', '\\btoken\\b'],
+  patterns: [
+    '\\b[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]\\b',
+    '\\b[Ss][Ee][Cc][Rr][Ee][Tt]\\b',
+    '\\b[Tt][Oo][Kk][Ee][Nn]\\b',
+  ],
   mode: 'block',
   message: 'Do not include secrets.',
   position: 'output',
