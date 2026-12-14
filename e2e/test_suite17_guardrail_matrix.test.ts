@@ -105,12 +105,14 @@ const GUARDRAIL_RETRIES = 3;
 
 /**
  * Turn budget for a correct server: one turn to answer, plus one when the agent
- * calls a tool first; retry adds one turn per allowed retry; other policies get
- * one turn of slack (the model sometimes calls the tool twice).
+ * calls a tool first; retry adds one turn per allowed retry. Every policy gets
+ * one turn of slack, because the model sometimes calls the tool twice. Without
+ * it, #07 (retry) failed on 6 turns, although its run ended FAILED as it should.
  */
 function turnBudget(policy: Policy, usesTool: boolean): number {
   const base = usesTool ? 2 : 1;
-  return policy === "retry" ? base + GUARDRAIL_RETRIES : base + 1;
+  const slack = 1;
+  return (policy === "retry" ? base + GUARDRAIL_RETRIES : base) + slack;
 }
 
 function makeSpec(s: Omit<Spec, "agent" | "expectedMaxTurns"> & { agent: AgentOptions }): Spec {

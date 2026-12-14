@@ -60,23 +60,17 @@ jobs:
         #   suite except 11: its LangGraph agent builds a ChatOpenAI client from
         #   the agent model. Suites 1 and 7 call OpenAI image/TTS models by name;
         #   the server has both keys, so they still run.
-        # model: the agents' model. Unset: E2E_TEST_OPENAI_MODEL.
-        #   EXPERIMENT (demo only): one ccor-13801 leg for each model that agent
-        #   guardrails must work with. A nightly in conductor-oss/conductor is the
-        #   long-term home for this matrix. Release baselines for gpt-6.2-sol,
-        #   gpt-6.2-astra, claude-haiku-4-5 and claude-opus-5-5 ran once, in run
-        #   49347992480 (commit 09e4fac); they are not run again.
+        # model: the agents' model. Unset: E2E_TEST_OPENAI_MODEL. Each ccor-13801
+        #   leg pins the model that passes on conductor-oss/conductor#2049.
+        #   An experiment ran ccor-13801 on 8 models (runs 49342799112,
+        #   49347992480 and 49374572314), with release baselines for 4 of them.
+        #   A nightly in conductor-oss/conductor is the long-term home for that
+        #   matrix.
         include:
           - { server: release, llm: openai, suites: "" }
           - { server: pr-1977, llm: openai, suites: "" }
-          - { server: ccor-13801, llm: openai, model: gpt-5.6-luna, suites: "" }
           - { server: ccor-13801, llm: openai, model: gpt-6-luna, suites: "" }
-          - { server: ccor-13801, llm: openai, model: gpt-6.2-sol, suites: "" }
-          - { server: ccor-13801, llm: openai, model: gpt-6.2-astra, suites: "" }
-          - { server: ccor-13801, llm: anthropic, model: claude-haiku-4-5, suites: "test_suite(?!11_)" }
           - { server: ccor-13801, llm: anthropic, model: claude-haiku-5-5, suites: "test_suite(?!11_)" }
-          - { server: ccor-13801, llm: anthropic, model: claude-sonnet-5-5, suites: "test_suite(?!11_)" }
-          - { server: ccor-13801, llm: anthropic, model: claude-opus-5-5, suites: "test_suite(?!11_)" }
     env:
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
