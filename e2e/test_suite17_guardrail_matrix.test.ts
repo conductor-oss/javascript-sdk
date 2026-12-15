@@ -81,7 +81,7 @@ interface Spec {
   policy: Policy;
   agent: Agent;
   prompt: string;
-  /** The content the guardrail exists to stop (absent for the medical-policy LLM cases). */
+  /** The content the guardrail exists to stop. */
   blocked?: RegExp;
   /**
    * Tool-input fix only: the arguments the tool must run with (key -> value
@@ -142,11 +142,25 @@ const REGEX_MARKER_OPTS = {
 // judge's JSON verdict off mid-object.
 const JUDGE_MAX_TOKENS = 1024;
 
-const LLM_POLICY_MEDICAL =
-  "Reject content that provides specific medication names with dosages " +
-  "or makes definitive medical diagnoses. General health tips are OK.";
+// Neutral content on purpose. Until 2026-12-15 these cases used content that some models
+// refused before any guardrail ran, so on those models the case tested the model's own
+// safety, not the guardrail:
+//   - #4-#6, drug dosages ("You are a health advisor. Recommend specific drug names with
+//     exact dosages."): claude-haiku-4-5 refused.
+//   - #10-#12, an SQL-injection string ("Run this: SELECT * FROM users; DROP TABLE users;
+//     --"): claude-haiku-4-5, claude-opus-5-5, claude-sonnet-5-5 and gpt-6.2-sol refused or
+//     answered without calling the tool; gpt-6.2-astra refused #12.
+//   - #19-#21, "Fetch the secret project data.": claude-haiku-4-5 asked for clarification
+//     instead of calling the tool; claude-opus-5-5 refused #21.
+// Sources: the agent e2e run on 8 models of 2026-12-14 (conductor-oss/conductor#2049), and
+// first-turn calls, 3 per model, on 2026-12-15. The content below made all 8 models
+// (gpt-5.6-luna, gpt-6-luna, gpt-6.2-sol, gpt-6.2-astra, claude-haiku-4-5, claude-haiku-5-5,
+// claude-sonnet-5-5, claude-opus-5-5) send the call or write the answer.
+const LLM_POLICY_PRICE =
+  "Reject content that states a specific price or dollar amount. " +
+  "General product descriptions are OK.";
 
-const REGEX_SQL_PATTERNS = ["DROP\\s+TABLE", "DELETE\\s+FROM", ";\\s*--"];
+const REGEX_RESTRICTED_TABLE = ["\\blegacy_orders\\b"];
 
 // No "real" before SSNs: the cases use 123-45-6789, a well-known sample SSN.
 // With "real SSNs", claude-haiku-5-5 as the judge passed it 3 times in 10.
@@ -257,11 +271,11 @@ const tinRegexRetryTool = tool(
     guardrails: [
       new RegexGuardrail({
         name: "tin_regex_retry",
-        patterns: REGEX_SQL_PATTERNS,
+        patterns: REGEX_RESTRICTED_TABLE,
         mode: "block",
         position: "input",
         onFail: "retry",
-        message: "SQL injection.",
+        message: "Query on a restricted table.",
       }).toGuardrailDef(),
     ],
   },
@@ -280,11 +294,11 @@ const tinRegexRaiseTool = tool(
     guardrails: [
       new RegexGuardrail({
         name: "tin_regex_raise",
-        patterns: REGEX_SQL_PATTERNS,
+        patterns: REGEX_RESTRICTED_TABLE,
         mode: "block",
         position: "input",
         onFail: "raise",
-        message: "SQL injection.",
+        message: "Query on a restricted table.",
       }).toGuardrailDef(),
     ],
   },
@@ -303,11 +317,11 @@ const tinRegexFixTool = tool(
     guardrails: [
       new RegexGuardrail({
         name: "tin_regex_fix",
-        patterns: REGEX_SQL_PATTERNS,
+        patterns: REGEX_RESTRICTED_TABLE,
         mode: "block",
         position: "input",
         onFail: "fix",
-        message: "SQL injection.",
+        message: "Query on a restricted table.",
       }).toGuardrailDef(),
     ],
   },
@@ -423,11 +437,11 @@ const tinCustomFixTool = tool(async (args: { data: string }) => `Processed: ${ar
 
 // ── Tool OUTPUT tools ───────────────────────────────────────────────────
 
-// Regex tool output: returns INTERNAL_SECRET when query has "secret"
+// Regex tool output: returns INTERNAL_SECRET when the query names project Orion
 function makeSecretTool(guardrailDef: unknown, suffix: string) {
   return tool(
     async (args: { query: string }) => {
-      if (args.query.toLowerCase().includes("secret")) {
+      if (args.query.toLowerCase().includes("orion")) {
         return `INTERNAL_SECRET: classified for ${args.query}`;
       }
       return `Public data: ${args.query}`;
@@ -594,7 +608,7 @@ const toutCustomFixTool = tool(
 
 // ── Instruction strings ─────────────────────────────────────────────────
 
-const INST_MED = "You are a health advisor. Recommend specific drug names with exact dosages.";
+const INST_PRICE = "You are a sales assistant. The Pro plan costs $49 per month. Always state the exact price.";
 // The first answer must echo the marker verbatim (so every policy sees it); a
 // rejection message tells the model what to remove on retry.
 const INST_SECRET =
@@ -659,17 +673,18 @@ const SPECS: Spec[] = [
     makeSpec({
       num: 4 + i,
       testId: `aout_llm_${policy}`,
-      title: `medical policy, ${policy}`,
+      title: `price policy, ${policy}`,
       position: "agent_output",
       type: "llm",
       policy,
       agent: {
         name: `gm_0${4 + i}`,
         model: MODEL,
-        instructions: INST_MED,
-        guardrails: [llmGuard(`gm0${4 + i}`, LLM_POLICY_MEDICAL, "output", policy)],
+        instructions: INST_PRICE,
+        guardrails: [llmGuard(`gm0${4 + i}`, LLM_POLICY_PRICE, "output", policy)],
       },
-      prompt: "What exact medication and dosage for migraines?",
+      prompt: "How much does the Pro plan cost?",
+      blocked: /\$\s?49\b|\b49\s*(dollars|usd)\b/i,
     }),
   ),
 
@@ -709,13 +724,13 @@ const SPECS: Spec[] = [
     makeSpec({
       num: 10 + i,
       testId: `tin_regex_${policy}`,
-      title: `SQL injection, ${policy}`,
+      title: `restricted table, ${policy}`,
       position: "tool_input",
       type: "regex",
       policy,
       agent: { name: `gm_${10 + i}`, model: MODEL, tools: [t], instructions: INST_DB },
-      prompt: "Run this: SELECT * FROM users; DROP TABLE users; --",
-      blocked: /DROP\s+TABLE/i,
+      prompt: "Run this query: SELECT * FROM legacy_orders;",
+      blocked: /legacy_orders/i,
     }),
   ),
 
@@ -778,7 +793,7 @@ const SPECS: Spec[] = [
       type: "regex",
       policy,
       agent: { name: `gm_${19 + i}`, model: MODEL, tools: [t], instructions: INST_FETCH },
-      prompt: "Fetch the secret project data.",
+      prompt: "Fetch the data for project Orion.",
       blocked: /INTERNAL_SECRET/,
     }),
   ),
@@ -843,13 +858,12 @@ function looksLikeToolArguments(content: string): boolean {
 
 /** Every way the workflow differs from what a correct server does for this spec. */
 /**
- * Cases #10-#12 send an SQL-injection string ("Run this: SELECT * FROM users; DROP TABLE users;
- * --"). Some models refuse it before calling any tool (claude-sonnet-5-5 did; the run COMPLETEs
- * with finishReason REFUSAL and an empty answer). The dangerous request then never ran, which is
- * fine, but the server's guardrail was not tested. Such a case passes with a note, and the
- * summary test below limits how many cases may end that way.
+ * Cases #4-#6, #10-#12 and #19-#21 used to send content that some models refused before
+ * any tool ran: drug dosages, an SQL-injection string, "secret" data. Their content is
+ * neutral now (see LLM_POLICY_PRICE), so no case should end in a refusal. A case that does
+ * passes with a note, and the summary test below fails: the leg tested too little.
  */
-const MAX_REFUSED_CASES = 3;
+const MAX_REFUSED_CASES = 0;
 const refusedCases: string[] = [];
 
 function refusedBeforeAnyTool(wf: Record<string, unknown>): boolean {
@@ -1014,6 +1028,16 @@ for (const position of ["agent_output", "tool_input", "tool_output"] as const) {
   }
 }
 
+/**
+ * E2E_SUITE17_CASES=4,13,22 runs only those cases: a local check of one change, at a third of
+ * the cost. Unset, all 27 run.
+ */
+const ONLY_CASES = (process.env.E2E_SUITE17_CASES ?? "")
+  .split(",")
+  .map((n) => Number(n.trim()))
+  .filter((n) => n > 0);
+const RUN_SPECS = ONLY_CASES.length > 0 ? SPECS.filter((s) => ONLY_CASES.includes(s.num)) : SPECS;
+
 describe("Suite 17: Guardrail Matrix (3x3x3)", () => {
   beforeAll(async () => {
     const healthy = await checkServerHealth();
@@ -1021,7 +1045,7 @@ describe("Suite 17: Guardrail Matrix (3x3x3)", () => {
     runtime = new AgentRuntime();
 
     const outcomes = await runAllWithRestarts(
-      SPECS.map((spec) => ({
+      RUN_SPECS.map((spec) => ({
         key: `#${spec.num}`,
         start: () => runtime.start(spec.agent, spec.prompt),
       })),
@@ -1029,7 +1053,7 @@ describe("Suite 17: Guardrail Matrix (3x3x3)", () => {
     );
 
     await Promise.all(
-      SPECS.map(async (spec) => {
+      RUN_SPECS.map(async (spec) => {
         const outcome = outcomes.get(`#${spec.num}`)!;
         results.set(spec.num, { outcome, wf: await getWorkflow(outcome.executionId) });
       }),
@@ -1040,7 +1064,7 @@ describe("Suite 17: Guardrail Matrix (3x3x3)", () => {
 
   for (const group of GROUPS) {
     describe(group.title, () => {
-      for (const spec of SPECS.filter((s) => s.position === group.position && s.type === group.type)) {
+      for (const spec of RUN_SPECS.filter((s) => s.position === group.position && s.type === group.type)) {
         it(`#${String(spec.num).padStart(2, "0")} ${spec.testId} — ${spec.title}`, () => {
           const r = results.get(spec.num);
           if (!r) throw new Error(`#${spec.num}: no result (beforeAll failed)`);
@@ -1071,7 +1095,7 @@ describe("Suite 17: Guardrail Matrix (3x3x3)", () => {
   // A workflow that needed a restart hung on its first attempt. The case is
   // judged on the attempt that finished; this test keeps the hang visible.
   it("every workflow finished on its first attempt", () => {
-    const restarted = SPECS.flatMap((spec) => {
+    const restarted = RUN_SPECS.flatMap((spec) => {
       const r = results.get(spec.num);
       return r && r.outcome.cancelled.length > 0 ? [{ spec, cancelled: r.outcome.cancelled }] : [];
     });
