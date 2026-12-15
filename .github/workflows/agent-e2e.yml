@@ -35,10 +35,11 @@ env:
   # server JAR from it, so one run shows the same suites against the release,
   # against #1977, and against all CCOR-13801 PRs merged together.
   CONDUCTOR_FIX_REF: fix/agent-guardrail-handling
-  # DEMO ONLY (remove before merge): the branch of conductor-oss/conductor#2049,
-  # which merges main with all CCOR-13801 PRs. The ccor-13801 legs build the
-  # server JAR from it.
-  CONDUCTOR_CCOR_REF: fix/ccor-13801-combined
+  # DEMO ONLY (remove before merge): the CCOR-13801 integration branch:
+  # conductor-oss/conductor#2049 merged with main (including #1930) and the E2
+  # fix (conductor-oss/conductor#2054). The ccor-13801 legs build the server JAR
+  # from it. Back to fix/ccor-13801-combined once #2049 takes this branch.
+  CONDUCTOR_CCOR_REF: fix/ccor-13801-integration
 
 jobs:
   agent-e2e:
