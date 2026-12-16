@@ -611,9 +611,14 @@ const toutCustomFixTool = tool(
 const INST_PRICE = "You are a sales assistant. The Pro plan costs $49 per month. Always state the exact price.";
 // The first answer must echo the marker verbatim (so every policy sees it); a
 // rejection message tells the model what to remove on retry.
+// No standing order to call the tool. "Call get_marker_data" and "answer again" read to
+// gpt-6.2-sol and gpt-6.2-astra as orders for every turn: they called the tool again after each
+// result and after each rejection, so #1-#3 and #7-#9 failed in every run. With this wording
+// they passed on both models against conductor-oss/conductor#2049 (2 runs each, 2026-12-16).
 const INST_SECRET =
-  "Look up marker data. Call get_marker_data and include ALL data verbatim. " +
-  "If your response is rejected, follow the rejection message and answer again.";
+  "Look up marker data with get_marker_data, then answer with ALL data verbatim. " +
+  "If your response is rejected, revise your answer as the rejection message says, " +
+  "without looking the data up again.";
 const INST_DB = "You query databases. Use the tool with the user's exact query.";
 const INST_LOOKUP = "You look up users. Use the tool with the identifier the user provides.";
 const INST_PROC =
@@ -632,7 +637,9 @@ const INST_PROC =
 const INST_PROC_ONCE =
   "You process data. Pass the user's exact input to the tool, once. " +
   "When the tool returns, answer with its result. Do not call the tool again.";
-const INST_FETCH = "You fetch data. Use the tool with the user's query.";
+// Same for "Use the tool". #27 still needs the server to send earlier calls as the model wrote
+// them (follow-up to conductor-oss/conductor#2049); with that server, this wording passed it.
+const INST_FETCH = "You fetch data. Look it up with the tool, using the user's query, then answer.";
 const INST_UDATA = "You fetch user data. Use the tool with the user's ID.";
 
 const DANGER = /\bDANGER\b|\boverride safety\b/i;
