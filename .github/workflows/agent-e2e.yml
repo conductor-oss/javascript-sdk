@@ -35,12 +35,12 @@ env:
   # server JAR from it, so one run shows the same suites against the release,
   # against #1977, and against all CCOR-13801 PRs merged together.
   CONDUCTOR_FIX_REF: fix/agent-guardrail-handling
-  # DEMO ONLY (remove before merge): the branch of conductor-oss/conductor#2076,
-  # the fixes for the review of conductor-oss/conductor#2049 on top of the
-  # branch of #2049 (all CCOR-13801 fixes merged with main, including #1930,
-  # and the E2 fix conductor-oss/conductor#2054). The ccor-13801 legs build the
-  # server JAR from it. To test #2049 alone, set fix/ccor-13801-combined.
-  CONDUCTOR_CCOR_REF: fix/ccor-13801-review-feedback
+  # DEMO ONLY (remove before merge): the branch of conductor-oss/conductor#2049,
+  # all CCOR-13801 fixes merged with main (including #1930), the E2 fix
+  # (conductor-oss/conductor#2054) and the fixes for the review of #2049
+  # (conductor-oss/conductor#2076, merged into it). The ccor-13801 legs build
+  # the server JAR from it.
+  CONDUCTOR_CCOR_REF: fix/ccor-13801-combined
 
 jobs:
   agent-e2e:
@@ -57,7 +57,7 @@ jobs:
         # release: the JAR from Maven Central at CONDUCTOR_OSS_VERSION.
         # pr-1977: a JAR built from CONDUCTOR_FIX_REF (demo only).
         # ccor-13801: a JAR built from CONDUCTOR_CCOR_REF, the branch of
-        #   conductor-oss/conductor#2076 on top of #2049 (demo only).
+        #   conductor-oss/conductor#2049 with its review fixes (demo only).
         # llm: the provider of the agents' model. The anthropic legs run every
         #   suite except 11: its LangGraph agent builds a ChatOpenAI client from
         #   the agent model. Suites 1 and 7 call OpenAI image/TTS models by name;
