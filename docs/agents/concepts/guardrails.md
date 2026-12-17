@@ -46,6 +46,20 @@ the instance directly. There is also a `guardrail.external({ name, position?,
 onFail? })` form for guardrails handled by a remote worker, and a
 `@Guardrail` decorator with `guardrailsFrom(instance)`.
 
+## Position
+
+| Attached to | `input` | `output` | Not set |
+|---|---|---|---|
+| An agent | the prompt (not run yet, see below) | the agent's answer | `output` |
+| A tool | the tool call, before the tool runs | what the tool returned, after it ran | `input` |
+
+Leave `position` unset unless you mean one of these. An unset position is not
+sent, and the server picks it by where the guardrail is attached. A tool
+guardrail with position `output` runs after the tool's side effects, so it
+cannot stop them. Older Conductor servers checked every tool guardrail before
+the tool ran, whatever its position. The server does not run agent-level
+`input` guardrails yet.
+
 ## Patterns
 
 Use `RegexGuardrail` for deterministic format checks, `LLMGuardrail` for
