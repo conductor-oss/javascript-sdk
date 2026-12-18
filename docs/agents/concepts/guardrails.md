@@ -2,8 +2,9 @@
 
 Guardrails validate input or output. Attach them at the agent level
 (`guardrails: [...]`) or per-tool (`tool(fn, { guardrails: [...] })`). Each has
-a `position` (`'input'` | `'output'`, default `'output'`) and an `onFail`
-policy (`'raise'` | `'retry'` | `'fix'` | `'human'`, default `'raise'`).
+an optional `position` (`'input'` | `'output'`; see [Position](#position)) and
+an `onFail` policy (`'raise'` | `'retry'` | `'fix'` | `'human'`, default
+`'raise'`).
 
 ```ts
 import { guardrail, RegexGuardrail, LLMGuardrail } from '@io-orkes/conductor-javascript/agents';
