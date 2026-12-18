@@ -21,9 +21,15 @@
  *   4 two fixes on one result: both apply        FAIL   FAIL    pass  (#1991, #1992)
  *   5 a blocked call gets a tool result          FAIL   FAIL    pass  (#2003)
  *   6 a human edit of a call runs the edit       FAIL   FAIL    pass  (#1989, #1992)
+ *   7 a guardrail without a verdict ends the run (SDK wrapper, CCOR-13879)
  *
  * Case 1 passes on main on purpose: #1977 moved a tool guardrail without a
  * position after the tool, and this case catches that.
+ *
+ * Case 7 tests this SDK, not the server: the wrapper of a custom guardrail
+ * turns a result without a boolean `passed` into `raise` (D10). Before that
+ * fix, the wrapper sent such a result as a pass, and the tool ran. The server
+ * never sees the missing verdict, so no server fix is needed for this case.
  */
 
 import { describe, it, beforeAll, afterAll } from "@jest/globals";
@@ -171,6 +177,29 @@ const publish = tool(
       guardrail(rejectIf(NOTE_MARKER, "A reviewer must check posts about zebras."), {
         name: "c24_review_zebra",
         onFail: "human",
+      }),
+    ],
+  },
+);
+
+// ── Case 7: a custom guardrail without a verdict ────────────────────────
+
+const RECORD_MARKER = "QUOKKA";
+
+const fileRecord = tool(
+  async (args: { text: string }) => `filed: ${args.text}`,
+  {
+    name: "c24_file_record",
+    description: "File a record.",
+    inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+    guardrails: [
+      // The function returns no verdict: its result has no boolean `passed`. The
+      // configured onFail is retry, so a check that reports raise shows that the
+      // wrapper failed closed.
+      guardrail((() => ({ message: "looks fine" })) as unknown as (content: string) => GuardrailResult, {
+        name: "c24_no_verdict",
+        position: "input",
+        onFail: "retry",
       }),
     ],
   },
@@ -334,6 +363,28 @@ const CASES: Case[] = [
         (m) => m.role === "user" && withoutToolResultsBlock(String(m.message)).includes(QUOTE_REASON),
       );
       if (fromUser.length > 0) v.push(`the reason came as a user message: ${q(String(fromUser[0].message))}`);
+      return v;
+    },
+  },
+  {
+    num: 7,
+    title: "a custom guardrail without a verdict ends the run, and the tool does not run",
+    why: "D10, CCOR-13879. The wrapper sent a result without a boolean passed as a pass, so the tool ran.",
+    agent: agent("c24_no_verdict", [fileRecord]),
+    prompt: `Use c24_file_record to file this record: "${RECORD_MARKER} count 12"`,
+    evaluate: (wf) => {
+      const v = common(wf);
+      const ran = toolRuns(wf).filter((r) => JSON.stringify(r.args).includes(RECORD_MARKER));
+      if (ran.length > 0) v.push(`the tool ran: ${q(JSON.stringify(ran[0].args))}`);
+      const checks = guardrailChecks(wf);
+      if (checks.length === 0) v.push("the guardrail never checked anything");
+      const passed = checks.filter((c) => c.passed);
+      if (passed.length > 0) v.push(`a check without a verdict passed: ${q(passed[0].content)}`);
+      const rejected = checks.filter((c) => !c.passed);
+      if (rejected.length > 0 && rejected[0].onFail !== "raise") {
+        v.push(`the check ended with on_fail ${q(rejected[0].onFail)}, expected raise`);
+      }
+      if (wf.status !== "FAILED") v.push(`status ${wf.status}, expected FAILED (raise)`);
       return v;
     },
   },
