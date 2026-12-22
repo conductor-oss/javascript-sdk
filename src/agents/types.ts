@@ -55,7 +55,14 @@ export type FinishReason =
 export type OnFail = "retry" | "raise" | "fix" | "human";
 
 /**
- * Guardrail position — applied to input or output.
+ * Guardrail position.
+ *
+ * - On an agent: `input` checks the prompt, `output` checks the agent's answer.
+ * - On a tool: `input` checks the tool call before the tool runs, `output`
+ *   checks what the tool returned, after it ran.
+ *
+ * Leave it unset to let the server pick by where the guardrail is attached:
+ * `output` on an agent, `input` on a tool. Unset is not sent to the server.
  */
 export type Position = "input" | "output";
 
@@ -69,7 +76,8 @@ export type GuardrailType = "regex" | "llm" | "custom" | "external";
  */
 export interface GuardrailDef {
   name: string;
-  position: Position;
+  /** Unset: the server picks (`output` on an agent, `input` on a tool). */
+  position?: Position;
   onFail: OnFail;
   guardrailType: GuardrailType;
   maxRetries?: number;

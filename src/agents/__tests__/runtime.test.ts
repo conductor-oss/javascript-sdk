@@ -907,13 +907,44 @@ describe("AgentRuntime", () => {
       return handler!(inputData);
     }
 
+    it("fails closed with raise when the guardrail returns no verdict", async () => {
+      const result = await registerAndInvoke(
+        { ...baseGDef, func: (() => ({ message: "looks fine" })) as unknown as GuardrailDef["func"] },
+        { content: "content" },
+      );
+
+      expect(result).toMatchObject({ passed: false, on_fail: "raise", should_continue: false });
+      expect(String(result.message)).toContain("returned no verdict");
+    });
+
+    it("fails closed when the guardrail returns a fix without a verdict", async () => {
+      const result = await registerAndInvoke(
+        { ...baseGDef, func: (() => ({ fixedOutput: "fixed" })) as unknown as GuardrailDef["func"] },
+        { content: "content" },
+      );
+
+      expect(result).toMatchObject({ passed: false, on_fail: "raise" });
+      expect(result.fixed_output).toBeUndefined();
+    });
+
+    it("fails closed when the guardrail returns nothing", async () => {
+      const result = await registerAndInvoke(
+        { ...baseGDef, func: (() => undefined) as unknown as GuardrailDef["func"] },
+        { content: "content" },
+      );
+
+      expect(result).toMatchObject({ passed: false, on_fail: "raise" });
+    });
+
     it("reports on_fail as 'pass' when the guardrail passes, even though onFail is 'retry'", async () => {
       const result = await registerAndInvoke(
         { ...baseGDef, func: () => ({ passed: true }) },
         { content: "clean content" },
       );
 
-      expect(result).toMatchObject({ passed: true, on_fail: "pass", should_continue: true });
+      // should_continue is true only for a retry. On a pass it is false, as in the
+      // other SDKs and in the server's normalize step.
+      expect(result).toMatchObject({ passed: true, on_fail: "pass", should_continue: false });
     });
 
     it("reports on_fail as the configured value when the guardrail fails", async () => {
@@ -922,12 +953,79 @@ describe("AgentRuntime", () => {
         { content: "This always works." },
       );
 
+      // A worker used as an external output guardrail needs should_continue: true on a
+      // retry; without it the server ends the loop with the rejected answer.
       expect(result).toMatchObject({
         passed: false,
         on_fail: "retry",
-        should_continue: false,
+        should_continue: true,
         message: "Unverifiable claims: always",
       });
+    });
+
+    it("keeps retry while the retry count is below maxRetries", async () => {
+      const result = await registerAndInvoke(
+        { ...baseGDef, maxRetries: 2, func: () => ({ passed: false, message: "no" }) },
+        { content: "content", iteration: 1 },
+      );
+
+      expect(result).toMatchObject({ passed: false, on_fail: "retry", should_continue: true });
+    });
+
+    it("changes retry to raise when the retry count reaches maxRetries", async () => {
+      const result = await registerAndInvoke(
+        { ...baseGDef, maxRetries: 2, func: () => ({ passed: false, message: "no" }) },
+        { content: "content", iteration: 2 },
+      );
+
+      expect(result).toMatchObject({ passed: false, on_fail: "raise", should_continue: false });
+    });
+
+    it("uses the server's default of 3 retries when maxRetries is not set", async () => {
+      const gDef = { ...baseGDef, func: () => ({ passed: false, message: "no" }) };
+
+      expect(await registerAndInvoke(gDef, { content: "content", iteration: 2 })).toMatchObject({
+        on_fail: "retry",
+      });
+      expect(await registerAndInvoke(gDef, { content: "content", iteration: 3 })).toMatchObject({
+        on_fail: "raise",
+      });
+    });
+
+    it("reads a retry count that is sent as text", async () => {
+      const result = await registerAndInvoke(
+        { ...baseGDef, maxRetries: 2, func: () => ({ passed: false, message: "no" }) },
+        { content: "content", iteration: "2" },
+      );
+
+      expect(result).toMatchObject({ on_fail: "raise" });
+    });
+
+    it("keeps fix when the guardrail gives a fixed output", async () => {
+      const result = await registerAndInvoke(
+        {
+          ...baseGDef,
+          onFail: "fix",
+          func: () => ({ passed: false, message: "redacted", fixedOutput: "[REDACTED]" }),
+        },
+        { content: "secret" },
+      );
+
+      expect(result).toMatchObject({
+        passed: false,
+        on_fail: "fix",
+        fixed_output: "[REDACTED]",
+        should_continue: false,
+      });
+    });
+
+    it("changes fix to raise when the guardrail gives no fixed output", async () => {
+      const result = await registerAndInvoke(
+        { ...baseGDef, onFail: "fix", func: () => ({ passed: false, message: "cannot fix" }) },
+        { content: "secret" },
+      );
+
+      expect(result).toMatchObject({ passed: false, on_fail: "raise", should_continue: false });
     });
 
     it("reports raise for a blocked custom tool-input guardrail", async () => {
@@ -960,7 +1058,22 @@ describe("AgentRuntime", () => {
         { content: "anything" },
       );
 
-      expect(result).toMatchObject({ passed: false, on_fail: "retry", should_continue: false });
+      expect(result).toMatchObject({ passed: false, on_fail: "retry", should_continue: true });
+    });
+
+    it("changes retry to raise at maxRetries when the guardrail function throws", async () => {
+      const result = await registerAndInvoke(
+        {
+          ...baseGDef,
+          maxRetries: 1,
+          func: () => {
+            throw new Error("boom");
+          },
+        },
+        { content: "anything", iteration: 1 },
+      );
+
+      expect(result).toMatchObject({ passed: false, on_fail: "raise", should_continue: false });
     });
   });
 });

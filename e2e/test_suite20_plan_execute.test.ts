@@ -236,6 +236,7 @@ Your output MUST end with a JSON fence like this:
 \`\`\`
 
 ## Rules:
+- The assemble step must write to a file named exactly report.md, and check_word_count must check report.md
 - Section files go in sections/ directory (01_intro.md, 02_body.md, etc.)
 - Each section should be 80-150 words
 - The assemble step must list ALL section files in order
@@ -440,6 +441,7 @@ Your output MUST end with a JSON fence like this:
 \`\`\`
 
 ## Rules:
+- The assemble step must write to a file named exactly report.md, and check_word_count must check report.md
 - Section files go in sections/ directory (01_intro.md, 02_body.md, etc.)
 - Each section should be 80-150 words
 - Every generate block MUST include "max_tokens": 8192

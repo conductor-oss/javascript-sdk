@@ -7,6 +7,7 @@ import type {
   ToolDef,
   GuardrailDef,
   FrameworkId,
+  OnFail,
 } from "./types.js";
 import { ConductorAgentError, AgentAPIError, WorkerStallError } from "./errors.js";
 import { LivenessMonitor } from "./liveness.js";
@@ -86,6 +87,21 @@ const DEPLOY_OPTS_KEYS = new Set(["schedules"]);
 
 /** Default client-side ceiling for a handle's `wait()` when no `timeoutSeconds` is given (mirrors `OrkesAgentClient`'s `ClientHandle.wait`). */
 const DEFAULT_WAIT_MS = 600_000;
+
+/**
+ * The retry budget of a custom guardrail without `maxRetries`. The serializer then sends
+ * no `maxRetries`, and the server uses its default, 3 (`GuardrailConfig.maxRetries`).
+ */
+const DEFAULT_GUARDRAIL_MAX_RETRIES = 3;
+
+/**
+ * Read the retry count that the server sends a guardrail worker as `iteration`: an
+ * integer, or text from an older server. Anything else counts as 0.
+ */
+function retryCountOf(value: unknown): number {
+  const n = typeof value === "string" ? Number(value.trim()) : value;
+  return typeof n === "number" && Number.isFinite(n) ? Math.trunc(n) : 0;
+}
 
 /**
  * True iff `x` is a plain options object rather than an agent — a native
@@ -1079,35 +1095,61 @@ export class AgentRuntime {
 
   /**
    * Register a custom guardrail worker.
-   * Server dispatches {guardrail.taskName} with {content, iteration}.
-   * Worker returns {passed, message, on_fail, ...}.
+   * Server dispatches {guardrail.taskName} with {content, iteration}; iteration is the
+   * retry count of this guardrail.
+   * Worker returns {passed, message, on_fail, fixed_output, guardrail_name, should_continue},
+   * as the workers of the other SDKs do: a retry at maxRetries, or a fix with no fixed
+   * output, becomes raise, and should_continue is true only for a retry. The server's
+   * normalize step applies the same rules to a custom guardrail. A worker that serves an
+   * external guardrail has no normalize step, so there the worker's output decides.
    */
   private async _registerGuardrailWorker(gDef: GuardrailDef, domain?: string): Promise<void> {
     const { taskName, func: fn } = gDef;
     if (!taskName || !fn) {
       throw new Error(`Custom guardrail '${gDef.name}' is missing its taskName or local handler`);
     }
+    const maxRetries = gDef.maxRetries ?? DEFAULT_GUARDRAIL_MAX_RETRIES;
     this.workerManager.addWorker(taskName, async (inputData) => {
       const raw = inputData["content"] ?? "";
       const content = typeof raw === "object" ? JSON.stringify(raw) : String(raw);
+      const iteration = retryCountOf(inputData["iteration"]);
+      const effectiveOnFail = (fixedOutput: unknown): OnFail => {
+        const onFail = gDef.onFail ?? "raise";
+        if (onFail === "retry" && iteration >= maxRetries) return "raise";
+        if (onFail === "fix" && fixedOutput == null) return "raise";
+        return onFail;
+      };
       try {
         const result = await fn(content);
-        const passed = result.passed ?? true;
+        if (typeof result?.passed !== "boolean") {
+          // No verdict: fail closed, as the server does (conductor-oss/conductor#2006).
+          // Counting it as a pass would let content through that nothing approved.
+          return {
+            passed: false,
+            message: `${gDef.name} returned no verdict: its result has no boolean passed field`,
+            on_fail: "raise",
+            guardrail_name: gDef.name,
+            should_continue: false,
+          };
+        }
+        const passed = result.passed;
+        const onFail = passed ? "pass" : effectiveOnFail(result.fixedOutput);
         return {
           passed,
           message: result.message ?? "",
-          on_fail: passed ? "pass" : (gDef.onFail ?? "raise"),
+          on_fail: onFail,
           fixed_output: result.fixedOutput,
           guardrail_name: gDef.name,
-          should_continue: passed,
+          should_continue: onFail === "retry",
         };
       } catch (err) {
+        const onFail = effectiveOnFail(undefined);
         return {
           passed: false,
           message: err instanceof Error ? err.message : String(err),
-          on_fail: gDef.onFail ?? "raise",
+          on_fail: onFail,
           guardrail_name: gDef.name,
-          should_continue: false,
+          should_continue: onFail === "retry",
         };
       }
     }, undefined, domain);

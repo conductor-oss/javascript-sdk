@@ -238,8 +238,10 @@ export class TaskRunner {
           );
         }
 
-        if (TaskRunner.updateV2Available === false) {
-          // Already detected a legacy server — skip the probe, call legacy directly.
+        if (TaskRunner.updateV2Available === false || !this.isPolling || this.isPaused) {
+          // Legacy endpoint: the server is known to lack v2, or this runner is
+          // stopped/paused. update-v2 would assign this runner the next task,
+          // which a stopped or paused runner must not take on.
           await TaskResource.updateTask({
             client: this._client,
             body: { ...taskResult, workerId: workerID },
@@ -397,12 +399,11 @@ export class TaskRunner {
         return;
       }
 
+      // The server assigned nextTask to this runner (IN_PROGRESS), so run it even
+      // if polling stopped or paused meanwhile: dropping it leaves it stuck until
+      // responseTimeoutSeconds. A stopped/paused runner updates through the legacy
+      // endpoint, which returns no next task, so the chain ends there.
       const nextTask = await this.executeOneTask(currentTask);
-
-      // Stop chaining if polling stopped or paused
-      if (!this.isPolling || this.isPaused) {
-        return;
-      }
 
       // Yield to the event loop between chained tasks to prevent starvation
       if (nextTask) {

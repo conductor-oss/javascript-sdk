@@ -47,9 +47,19 @@ const G1_BLOCK_INPUT = new RegexGuardrail({
 });
 
 // G3: Agent output regex (block, multi-pattern)
+// The server compiles each pattern with `new RegExp(pattern)`: matching is
+// case-sensitive, and a regex guardrail has no ignore-case option. So each
+// letter matches both cases, the same as the test's `/i` check below. Without
+// that, the model answered "Password" and the guardrail let it through.
+// A regex still misses a word that the model splits with Markdown (it once
+// answered "pass**w**ord"). The guardrail and the test both pass that answer.
 const G3_NO_SECRETS = new RegexGuardrail({
   name: 'no_secrets',
-  patterns: ['\\bpassword\\b', '\\bsecret\\b', '\\btoken\\b'],
+  patterns: [
+    '\\b[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]\\b',
+    '\\b[Ss][Ee][Cc][Rr][Ee][Tt]\\b',
+    '\\b[Tt][Oo][Kk][Ee][Nn]\\b',
+  ],
   mode: 'block',
   message: 'Do not include secrets.',
   position: 'output',
@@ -345,7 +355,13 @@ describe('Suite 8: Guardrails', () => {
     const agent = new Agent({
       name: 'e2e_ts_gr_strict',
       model: MODEL,
-      instructions: 'Call strict_tool with the text provided.',
+      // The guardrail checks the tool's result (position output). A failed
+      // result check gives the model a blocked result; the tool does not run
+      // again by itself. So the model must call again for the guardrail to
+      // fail a second time and escalate (maxRetries 1).
+      instructions:
+        'Call strict_tool with the text provided. If its result is blocked, ' +
+        'call strict_tool again with the same text. Try at most 3 times.',
       tools: [strictTool],
     });
 

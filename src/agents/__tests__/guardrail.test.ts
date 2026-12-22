@@ -20,7 +20,7 @@ describe("guardrail()", () => {
 
     expect(def.name).toBe("my_guard");
     expect(def.guardrailType).toBe("custom");
-    expect(def.position).toBe("output"); // default
+    expect(def.position).toBeUndefined(); // unset: the server picks
     expect(def.onFail).toBe("raise"); // default
     expect(def.taskName).toBe("my_guard");
     expect(def.func).toBe(fn);
@@ -73,7 +73,7 @@ describe("guardrail.external()", () => {
 
     expect(def.name).toBe("remote_guard");
     expect(def.guardrailType).toBe("external");
-    expect(def.position).toBe("output"); // default
+    expect(def.position).toBeUndefined(); // unset: the server picks
     expect(def.onFail).toBe("raise"); // default
     expect(def.taskName).toBe("remote_guard");
     expect(def.func).toBeNull();
@@ -123,7 +123,7 @@ describe("RegexGuardrail", () => {
       mode: "allow",
     });
 
-    expect(g.position).toBe("output");
+    expect(g.position).toBeUndefined();
     expect(g.onFail).toBe("raise");
     expect(g.message).toBeUndefined();
   });
@@ -194,7 +194,7 @@ describe("LLMGuardrail", () => {
       policy: "Is this safe?",
     });
 
-    expect(g.position).toBe("output");
+    expect(g.position).toBeUndefined();
     expect(g.onFail).toBe("raise");
     expect(g.maxTokens).toBeUndefined();
   });
@@ -325,7 +325,7 @@ describe("@Guardrail decorator", () => {
     const defs = guardrailsFrom(new Defaults());
     expect(defs).toHaveLength(1);
     expect(defs[0].name).toBe("myGuard");
-    expect(defs[0].position).toBe("output");
+    expect(defs[0].position).toBeUndefined();
     expect(defs[0].onFail).toBe("raise");
     expect(defs[0].guardrailType).toBe("custom");
   });
@@ -355,6 +355,10 @@ describe("human + input guardrail validation", () => {
 
   it("guardrail() allows onFail='human' with position='output'", () => {
     expect(() => guardrail(fn, { name: "g", onFail: "human", position: "output" })).not.toThrow();
+  });
+
+  it("guardrail() allows onFail='human' with no position (a tool guardrail reviews the call)", () => {
+    expect(() => guardrail(fn, { name: "g", onFail: "human" })).not.toThrow();
   });
 
   it("guardrail.external throws when onFail='human' and position='input'", () => {
