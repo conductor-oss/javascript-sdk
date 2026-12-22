@@ -30,49 +30,37 @@ concurrency:
 # exist from 3.32.0-rc.8 onward, so never pin below that.
 env:
   CONDUCTOR_OSS_VERSION: ${{ vars.E2E_TEST_OSS_CONDUCTOR_VERSION || '3.33.0' }} # shared org var — see note above
-  # DEMO ONLY (remove before merge): the first attempt at the agent guardrail
-  # fixes (conductor-oss/conductor#1977). The pr-1977 matrix leg builds the
-  # server JAR from it, so one run shows the same suites against the release,
-  # against #1977, and against all CCOR-13801 PRs merged together.
-  CONDUCTOR_FIX_REF: fix/agent-guardrail-handling
-  # DEMO ONLY (remove before merge): the branch of conductor-oss/conductor#2049,
-  # all CCOR-13801 fixes merged with main (including #1930), the E2 fix
-  # (conductor-oss/conductor#2054) and the fixes for the review of #2049
-  # (conductor-oss/conductor#2076, merged into it). The ccor-13801 legs build
-  # the server JAR from it.
-  CONDUCTOR_CCOR_REF: fix/ccor-13801-combined
 
 jobs:
   agent-e2e:
-    # Only the ccor-13801 legs name their model: the release and pr-1977
-    # names stay as they were.
     name: agent-e2e (${{ matrix.server }}${{ matrix.model && format(', {0}/{1}', matrix.llm, matrix.model) || '' }})
     runs-on: ubuntu-latest
-    # The pr-1977 and ccor-13801 legs also build the server from source.
+    # A main leg also builds the server from source.
     timeout-minutes: 60
     strategy:
-      # Each leg must finish: the point is to compare their results.
+      # Each leg must finish, so a failure on one model does not hide the
+      # results of the other.
       fail-fast: false
       matrix:
-        # release: the JAR from Maven Central at CONDUCTOR_OSS_VERSION.
-        # pr-1977: a JAR built from CONDUCTOR_FIX_REF (demo only).
-        # ccor-13801: a JAR built from CONDUCTOR_CCOR_REF, the branch of
-        #   conductor-oss/conductor#2049 with its review fixes (demo only).
-        # llm: the provider of the agents' model. The anthropic legs run every
+        # server: where the server JAR comes from.
+        #   release: Maven Central at CONDUCTOR_OSS_VERSION.
+        #   main: built from conductor-oss/conductor main. TEMPORARY: the suites
+        #     need the CCOR-13801 fixes (conductor-oss/conductor#2049), and no
+        #     release has them yet. When CONDUCTOR_OSS_VERSION points at a
+        #     release with them, set server: release on both legs and remove
+        #     the build step.
+        # llm: the provider of the agents' model. The anthropic leg runs every
         #   suite except 11: its LangGraph agent builds a ChatOpenAI client from
         #   the agent model. Suites 1 and 7 call OpenAI image/TTS models by name;
         #   the server has both keys, so they still run.
-        # model: the agents' model. Unset: E2E_TEST_OPENAI_MODEL. Each ccor-13801
-        #   leg pins the model that passes on conductor-oss/conductor#2049.
-        #   An experiment ran ccor-13801 on 8 models (runs 49342799112,
-        #   49347992480 and 49374572314), with release baselines for 4 of them.
+        # model: the agents' model. Unset: E2E_TEST_OPENAI_MODEL. Each leg pins
+        #   a model that passes with the CCOR-13801 fixes. An experiment ran
+        #   them on 8 models (runs 49342799112, 49347992480 and 49374572314).
         #   A nightly in conductor-oss/conductor is the long-term home for that
         #   matrix.
         include:
-          - { server: release, llm: openai, suites: "" }
-          - { server: pr-1977, llm: openai, suites: "" }
-          - { server: ccor-13801, llm: openai, model: gpt-6-luna, suites: "" }
-          - { server: ccor-13801, llm: anthropic, model: claude-haiku-5-5, suites: "test_suite(?!11_)" }
+          - { server: main, llm: openai, model: gpt-6-luna, suites: "" }
+          - { server: main, llm: anthropic, model: claude-haiku-5-5, suites: "test_suite(?!11_)" }
     env:
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -121,7 +109,7 @@ jobs:
             fi
           }
           # Responses API, as the server uses; 16 is its minimum max_output_tokens.
-          # The anthropic legs run their agents on an Anthropic model, probed below.
+          # The anthropic leg runs its agents on an Anthropic model, probed below.
           # The gpt-6.2 models reject effort "none" (HTTP 400); "low" is their lowest.
           case "$CONDUCTOR_AGENT_LLM_MODEL" in openai/*)
             openai_model=${CONDUCTOR_AGENT_LLM_MODEL#openai/}
@@ -182,16 +170,14 @@ jobs:
           curl -sfL "https://repo1.maven.org/maven2/org/conductoross/conductor-server/${CONDUCTOR_OSS_VERSION}/conductor-server-${CONDUCTOR_OSS_VERSION}-boot.jar" \
             --output conductor-server-boot.jar
 
-      # pr-1977 builds CONDUCTOR_FIX_REF; ccor-13801 builds CONDUCTOR_CCOR_REF.
+      # TEMPORARY (see matrix.server): a main leg builds conductor main.
       # Cloned outside the workspace, so the e2e glob (**/e2e/**) cannot pick
-      # up anything from the server repo. No cache: the branches move.
-      - name: Build server JAR from ${{ matrix.server == 'pr-1977' && env.CONDUCTOR_FIX_REF || env.CONDUCTOR_CCOR_REF }}
-        if: matrix.server != 'release'
-        env:
-          SERVER_REF: ${{ matrix.server == 'pr-1977' && env.CONDUCTOR_FIX_REF || env.CONDUCTOR_CCOR_REF }}
+      # up anything from the server repo. No cache: main moves.
+      - name: Build server JAR from conductor main
+        if: matrix.server == 'main'
         run: |
           src="$RUNNER_TEMP/conductor"
-          git clone --depth 1 --branch "$SERVER_REF" https://github.com/conductor-oss/conductor.git "$src"
+          git clone --depth 1 --branch main https://github.com/conductor-oss/conductor.git "$src"
           git -C "$src" log -1 --format='Building conductor %H (%s)'
           (cd "$src" && ./gradlew :conductor-server:bootJar -x test -q)
           cp "$src"/server/build/libs/conductor-server-*-boot.jar conductor-server-boot.jar
